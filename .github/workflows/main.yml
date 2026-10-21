@@ -27,6 +27,10 @@ jobs:
     runs-on: ubuntu-latest
     # Environments
     environment: ${{ github.event.inputs.env }}
+    # Run every step from the Terraform root module unless a step says otherwise
+    defaults:
+      run:
+        working-directory: infra
 
     steps:
       # Pull the repo so Terraform files are available
@@ -45,8 +49,33 @@ jobs:
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: 1.1.9
+          # use_lockfile in backend.tf needs Terraform >= 1.10
+          terraform_version: 1.16.4
           terraform_wrapper: false
+
+      # Install pnpm at the version pinned in frontend/package.json (packageManager)
+      - name: Setup pnpm
+        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+
+      # Install Node for the Next.js build (frontend README requires 20.9+)
+      - name: Setup Node
+        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      # Build the static export into frontend/out before touching AWS, so a broken build fails fast
+      - name: Build frontend
+        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
 
       # Setup Terraform vars
       - name: Set Terraform vars
@@ -71,6 +100,11 @@ jobs:
       - name: Terraform Apply
         if: ${{ github.event.inputs.action == 'Terraform_apply' }}
         run: terraform apply -auto-approve
+
+      # Upload the built site into the bucket Terraform created
+      - name: Deploy frontend
+        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        run: aws s3 sync ../frontend/out "s3://$(terraform output -raw frontend_bucket)" --delete
 
       # Destroy resources in AWS when destroying
       - name: Terraform Destroy
