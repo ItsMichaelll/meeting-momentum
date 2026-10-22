@@ -16,5 +16,5 @@ resource "aws_transcribe_vocabulary" "meeting" {
   vocabulary_name = var.vocabulary_name
   language_code   = "en-US"
   phrases         = var.vocabulary_phrases
-  force_destory = true;
+  force_destory = true
 }
