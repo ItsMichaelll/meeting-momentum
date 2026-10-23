@@ -5,3 +5,17 @@ module "s3_frontend" {
   source = "./modules/s3-frontend"
   name   = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
 }
+
+module "transcribe" {
+  source = "./modules/transcribe"
+
+  bucket_name = "${var.project_name}-${var.environment}-${data.aws_caller_identity.current.account_id}-transcribe-bucket"
+
+  vocabulary_name = "${var.project_name}-${var.environment}-vocab"
+
+  vocabulary_phrases = [
+    "Terraform",
+    "Kubernetes",
+    "Docker",
+  ]
+}
