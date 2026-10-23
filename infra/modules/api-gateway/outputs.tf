@@ -1,5 +1,5 @@
 output "curl_domain_url" {
-  depends_on = [aws_api_gateway_base_path_mapping.this]
+  depends_on = [aws_api_gateway_stage.this]
 
   description = "API Gateway Domain URL"
   value       = "curl -H 'Host: ${var.rest_api_domain_name}' 'https://meeting-momentum-frontend.s3.us-east-1.amazonaws.com${var.rest_api_path}'"
