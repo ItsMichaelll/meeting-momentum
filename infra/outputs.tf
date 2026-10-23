@@ -7,3 +7,8 @@ output "frontend_bucket" {
   description = "Name of the bucket the Next.js export is synced into."
   value       = module.s3_frontend.bucket_id
 }
+
+output "api_invoke_url" {
+  description = "URL of the deployed API Gateway route."
+  value       = module.api_gateway.invoke_url
+}
