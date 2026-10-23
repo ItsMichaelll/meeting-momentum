@@ -5,20 +5,18 @@ variable "stage_name" {
 }
 
 variable "rest_api_name" {
-
-  description = "Rest API name"
+  description = "REST API name."
   type        = string
   default     = "meeting_momentum"
 }
 
-variable "rest_api_path" {
-  default     = "/meetings"
-  description = "path to create in the api rest gateway"
+variable "integration_uri" {
+  description = "HTTP backend URL for the API integration."
   type        = string
 }
 
-variable "rest_api_domain_name" {
-  default     = "https://meeting-momentum-frontend.s3.us-east-1.amazonaws.com/"
-  description = "domain of rest api"
+variable "rest_api_path" {
+  description = "Path exposed by API Gateway."
   type        = string
+  default     = "/meetings"
 }

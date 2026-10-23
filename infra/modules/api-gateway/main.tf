@@ -14,13 +14,13 @@ resource "aws_api_gateway_rest_api" "this" {
       version = "1.0"
     }
     paths = {
-      "/meetings" = {
+      (var.rest_api_path) = {
         get = {
           x-amazon-apigateway-integration = {
             httpMethod           = "GET"
             payloadFormatVersion = "1.0"
             type                 = "HTTP_PROXY"
-            uri                  = "https://meeting-momentum-frontend.s3.us-east-1.amazonaws.com/meetings"
+            uri                  = var.integration_uri
           }
         }
       }
