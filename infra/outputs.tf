@@ -12,3 +12,13 @@ output "api_invoke_url" {
   description = "URL of the deployed API Gateway route."
   value       = module.api_gateway.invoke_url
 }
+
+output "user_pool_id" {
+  description = "Cognito user pool ID."
+  value       = module.cognito.user_pool_id
+}
+
+output "user_pool_arn" {
+  description = "Cognito user pool ARN."
+  value       = module.cognito.user_pool_arn
+}
