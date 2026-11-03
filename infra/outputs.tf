@@ -22,3 +22,8 @@ output "user_pool_arn" {
   description = "Cognito user pool ARN."
   value       = module.cognito.user_pool_arn
 }
+
+output "user_pool_client_id" {
+  description = "Public browser app client ID."
+  value       = module.cognito.user_pool_client_id
+}
