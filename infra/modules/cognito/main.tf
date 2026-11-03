@@ -39,3 +39,12 @@ resource "aws_cognito_user_pool" "this" {
     }
   }
 }
+
+resource "aws_cognito_user_pool_client" "web" {
+  name                          = "${var.name}-web"
+  user_pool_id                  = aws_cognito_user_pool.this.id
+  generate_secret               = false
+  prevent_user_existence_errors = "ENABLED"
+  explicit_auth_flows           = ["ALLOW_USER_SRP_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"]
+  enable_token_revocation       = true
+}
