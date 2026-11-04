@@ -1,0 +1,35 @@
+"use client";
+
+import { fetchAuthSession } from "aws-amplify/auth";
+import { configureAuth } from "./auth";
+
+export async function fetchMeetings(signal?: AbortSignal) {
+  await configureAuth();
+  const session = await fetchAuthSession();
+  const token = session.tokens?.idToken?.toString();
+  if (!token)
+    throw new Error("Your session has expired. Please sign in again.");
+  let apiUrl = process.env.NEXT_PUBLIC_MEETINGS_API_URL;
+  if (!apiUrl) {
+    const response = await fetch("/auth-config.json", {
+      cache: "no-store",
+      signal,
+    });
+    if (!response.ok)
+      throw new Error("The meetings service is not configured yet.");
+    const config = await response.json();
+    apiUrl = config.apiUrl;
+  }
+  if (!apiUrl) throw new Error("The meetings service is not configured yet.");
+  const response = await fetch(apiUrl, {
+    headers: { "X-Auth-Token": token },
+    signal,
+  });
+  if (response.status === 401 || response.status === 403)
+    throw new Error(
+      "Your session could not be verified. Please sign in again.",
+    );
+  if (!response.ok)
+    throw new Error("We couldn't load meetings. Please try again.");
+  return response;
+}
