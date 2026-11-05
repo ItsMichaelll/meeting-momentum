@@ -105,7 +105,7 @@ jobs:
       - name: Deploy frontend
         if: ${{ github.event.inputs.action == 'Terraform_apply' }}
         run: |
-          printf '{"userPoolId":"%s","userPoolClientId":"%s"}\n' "$(terraform output -raw user_pool_id)" "$(terraform output -raw user_pool_client_id)" > ../frontend/out/auth-config.json
+          printf '{"userPoolId":"%s","userPoolClientId":"%s","apiUrl":"%s"}\n' "$(terraform output -raw user_pool_id)" "$(terraform output -raw user_pool_client_id)" "$(terraform output -raw api_invoke_url)" > ../frontend/out/auth-config.json
           aws s3 sync ../frontend/out "s3://$(terraform output -raw frontend_bucket)" --delete
 
       # Destroy resources in AWS when destroying

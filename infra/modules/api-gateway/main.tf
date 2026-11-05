@@ -13,14 +13,69 @@ resource "aws_api_gateway_rest_api" "this" {
       title   = var.rest_api_name
       version = "1.0"
     }
+    components = {
+      securitySchemes = {
+        Cognito = {
+          type                         = "apiKey"
+          name                         = "X-Auth-Token"
+          in                           = "header"
+          x-amazon-apigateway-authtype = "cognito_user_pools"
+          x-amazon-apigateway-authorizer = {
+            type         = "cognito_user_pools"
+            providerARNs = [var.user_pool_arn]
+          }
+        }
+      }
+    }
+    x-amazon-apigateway-gateway-responses = {
+      DEFAULT_4XX = {
+        responseParameters = {
+          "gatewayresponse.header.Access-Control-Allow-Origin" = "'*'"
+        }
+      }
+      DEFAULT_5XX = {
+        responseParameters = {
+          "gatewayresponse.header.Access-Control-Allow-Origin" = "'*'"
+        }
+      }
+    }
     paths = {
       (var.rest_api_path) = {
         get = {
+          security = [{ Cognito = [] }]
           x-amazon-apigateway-integration = {
             httpMethod           = "GET"
             payloadFormatVersion = "1.0"
             type                 = "HTTP_PROXY"
             uri                  = var.integration_uri
+          }
+        }
+        options = {
+          responses = {
+            "200" = {
+              description = "CORS preflight"
+              headers = {
+                "Access-Control-Allow-Origin"  = { schema = { type = "string" } }
+                "Access-Control-Allow-Headers" = { schema = { type = "string" } }
+                "Access-Control-Allow-Methods" = { schema = { type = "string" } }
+              }
+            }
+          }
+          x-amazon-apigateway-integration = {
+            type = "mock"
+            requestTemplates = {
+              "application/json" = "{\"statusCode\": 200}"
+            }
+            responses = {
+              default = {
+                statusCode = "200"
+                responseParameters = {
+                  "method.response.header.Access-Control-Allow-Origin"  = "'*'"
+                  "method.response.header.Access-Control-Allow-Headers" = "'X-Auth-Token,Content-Type'"
+                  "method.response.header.Access-Control-Allow-Methods" = "'GET,OPTIONS'"
+                }
+              }
+            }
           }
         }
       }

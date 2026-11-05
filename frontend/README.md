@@ -9,12 +9,13 @@ The Next.js frontend for Meeting Momentum.
 
 ## Configure sign-in
 
-1. Run the Terraform apply workflow for your GitHub environment. In the completed run, open **Terraform Apply** and find `user_pool_id` and `user_pool_client_id` under **Outputs**.
+1. Run the Terraform apply workflow for your GitHub environment. In the completed run, open **Terraform Apply** and find `user_pool_id`, `user_pool_client_id`, and `api_invoke_url` under **Outputs**.
 2. Create a file named `.env.local` inside the `frontend` directory. Copy the output values into it:
 
 ```dotenv
 NEXT_PUBLIC_COGNITO_USER_POOL_ID=<user_pool_id>
 NEXT_PUBLIC_COGNITO_CLIENT_ID=<user_pool_client_id>
+NEXT_PUBLIC_MEETINGS_API_URL=<api_invoke_url>
 ```
 
 Restart the development server after creating or changing this file.
@@ -24,6 +25,7 @@ If Terraform is initialized locally with the same backend, you can also retrieve
 ```bash
 terraform -chdir=infra output -raw user_pool_id
 terraform -chdir=infra output -raw user_pool_client_id
+terraform -chdir=infra output -raw api_invoke_url
 ```
 
 ## Run locally

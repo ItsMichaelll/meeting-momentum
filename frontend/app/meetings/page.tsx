@@ -1,11 +1,12 @@
 import type { Metadata } from "next";
+import { AuthGate } from "../components/auth-gate";
+import { MeetingsContent } from "../components/meetings-content";
 
 export const metadata: Metadata = { title: "Meetings" };
-
 export default function MeetingsPage() {
   return (
-    <main id="main-content" className="page-width empty-page">
-      <h1>Meetings</h1>
-    </main>
+    <AuthGate>
+      <MeetingsContent />
+    </AuthGate>
   );
 }

@@ -48,15 +48,17 @@ export function SiteNav() {
   }
   return (
     <nav className="site-nav" aria-label="Main navigation">
-      {links.map(({ href, label }) => (
-        <Link
-          key={href}
-          href={href}
-          aria-current={pathname === href ? "page" : undefined}
-        >
-          {label}
-        </Link>
-      ))}
+      {links
+        .filter(({ href }) => signedIn || href === "/")
+        .map(({ href, label }) => (
+          <Link
+            key={href}
+            href={href}
+            aria-current={pathname === href ? "page" : undefined}
+          >
+            {label}
+          </Link>
+        ))}
       {signedIn ? (
         <button
           type="button"
