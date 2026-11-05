@@ -31,5 +31,6 @@ export async function fetchMeetings(signal?: AbortSignal) {
     );
   if (!response.ok)
     throw new Error("We couldn't load meetings. Please try again.");
-  return response;
+  
+  return response.json();
 }
