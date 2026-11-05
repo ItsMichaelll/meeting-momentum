@@ -38,8 +38,7 @@ variable "db_engine" {
 variable "db_engine_version" {
   description = "PostgreSQL engine version."
   type        = string
-  # TODO(GARY): set the PostgreSQL engine version — list options with `aws rds describe-db-engine-versions --engine postgres --query "DBEngineVersions[].EngineVersion"`
-  default = "REPLACE_ME_POSTGRES_ENGINE_VERSION"
+  default = "18"
 }
 
 variable "db_instance_class" {
@@ -61,7 +60,7 @@ variable "db_password" {
 
   validation {
     condition     = length(var.db_password) >= 8 && !can(regex("[/@\" ']", var.db_password))
-    error_message = "db_password must be at least 8 characters and must not contain /, @, \", ' or spaces (RDS restriction)."
+    error_message = "db_password m at least 8 characters and must not contain /, @, \", ' or spaces (RDS restriction)."
   }
 }
 
