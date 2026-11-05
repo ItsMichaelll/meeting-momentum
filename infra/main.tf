@@ -31,3 +31,8 @@ module "cognito" {
   source = "./modules/cognito"
   name   = "${var.project_name}-${var.environment}-users-${data.aws_caller_identity.current.account_id}"
 }
+
+module "lambda" {
+  source = "./modules/lambda"
+  name   = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
+}

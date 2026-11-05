@@ -27,18 +27,18 @@ resource "aws_cloudwatch_log_group" "log" {
 }
 data "archive_file" "lambda_zip"{
 
-    type = "zip"
-    source_dir = "${path.module}/backend/Handler.py"
+    type        = "zip"
+    source_dir  = "${path.module}/backend/Handler.py"
     output_path = "${path.module}/backend/function.zip"
 }
 resource "aws_lambda_function" "this"{
-    filename = data.archive_file.lambda_zip.output_path
-    function_name = "momentum_lambda_function"
-    role = aws_iam_role.momentum.arn
-    handler = "handler.lambda_handler"
-    runtime = var.runtime
-    memory_size = var.memory_size
-    timeout     = var.timeout
+    filename        = data.archive_file.lambda_zip.output_path
+    function_name   = "momentum_lambda_function"
+    role            = aws_iam_role.momentum.arn
+    handler         = "handler.lambda_handler"
+    runtime         = var.runtime
+    memory_size     = var.memory_size
+    timeout         = var.timeout
     
     environment {
     variables = {
