@@ -11,6 +11,17 @@ type Meeting = {
   status: "scheduled" | "completed" | "cancelled";
 };
 
+// Meeting card component to display meeting details from props passed down
+function MeetingCard({ meeting }: { meeting: Meeting }) {
+  return (
+    <article className="meeting-card">
+      <h2>{meeting.title}</h2>
+      <p>{new Date(meeting.startsAt).toLocaleString()}</p>
+      <p>Status: {meeting.status}</p>
+    </article>
+  );
+}
+
 export function MeetingsContent() {
   // set setError and setMeetings to be used in useEffect
   const [error, setError] = useState("");
@@ -55,11 +66,7 @@ export function MeetingsContent() {
 
       <ul>
         {meetings.map((meeting) => (
-          <li key={meeting.id}>
-            <h2>{meeting.title}</h2>
-            <p>{new Date(meeting.startsAt).toLocaleString()}</p>
-            <p>Status: {meeting.status}</p>
-          </li>
+          <MeetingCard key={meeting.id} meeting={meeting} />
         ))}
       </ul>
 
