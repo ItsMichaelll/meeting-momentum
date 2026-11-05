@@ -12,3 +12,13 @@ output "api_invoke_url" {
   description = "URL of the deployed API Gateway route."
   value       = module.api_gateway.invoke_url
 }
+
+output "db_endpoint" {
+  description = "RDS endpoint (host:port) for the backend Lambdas."
+  value       = module.database.endpoint
+}
+
+output "db_name" {
+  description = "Name of the application database on the RDS instance."
+  value       = module.database.name
+}

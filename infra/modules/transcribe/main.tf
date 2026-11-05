@@ -17,3 +17,4 @@ resource "aws_transcribe_vocabulary" "meeting" {
   language_code   = "en-US"
   phrases         = var.vocabulary_phrases
 }
+
