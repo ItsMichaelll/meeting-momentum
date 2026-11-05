@@ -14,7 +14,14 @@ type Meeting = {
 export function MeetingsContent() {
   // set setError and setMeetings to be used in useEffect
   const [error, setError] = useState("");
-  const [meetings, setMeetings] = useState<Meeting[]>([]);
+  const [meetings, setMeetings] = useState<Meeting[]>([
+    {
+      id: "meeting-123",
+      title: "Sprint planning",
+      startsAt: "2026-11-12T15:00:00Z",
+      status: "scheduled",
+    }
+  ]);
   
   useEffect(() => {
     const controller = new AbortController();
@@ -45,6 +52,17 @@ export function MeetingsContent() {
           {error}
         </p>
       )}
+
+      <ul>
+        {meetings.map((meeting) => (
+          <li key={meeting.id}>
+            <h2>{meeting.title}</h2>
+            <p>{new Date(meeting.startsAt).toLocaleString()}</p>
+            <p>Status: {meeting.status}</p>
+          </li>
+        ))}
+      </ul>
+
     </main>
   );
 }

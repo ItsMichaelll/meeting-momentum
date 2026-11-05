@@ -9,7 +9,11 @@ export async function fetchMeetings(signal?: AbortSignal) {
   const token = session.tokens?.idToken?.toString();
   if (!token)
     throw new Error("Your session has expired. Please sign in again.");
+
+  // Get api address
   let apiUrl = process.env.NEXT_PUBLIC_MEETINGS_API_URL;
+
+  // If apiUrl not found, look in /auth-config.json
   if (!apiUrl) {
     const response = await fetch("/auth-config.json", {
       cache: "no-store",
@@ -32,5 +36,6 @@ export async function fetchMeetings(signal?: AbortSignal) {
   if (!response.ok)
     throw new Error("We couldn't load meetings. Please try again.");
   
+  // return parsed meeting data
   return response.json();
 }
