@@ -54,12 +54,12 @@ resource "aws_lambda_function" "this"{
 
   depends_on = [
     aws_iam_role_policy_attachment.basic_execution,
-    aws_cloudwatch_log_group.lambda,
+    aws_cloudwatch_log_group.log,
   ]
 }
 resource "aws_lambda_function_url" "this" {
   count              = var.enable_function_url ? 1 : 0
   function_name      = aws_lambda_function.this.function_name
-  authorization_type = "NONE" # change to "AWS_IAM" to require signed requests
+  authorization_type = "NONE"
 }
 
