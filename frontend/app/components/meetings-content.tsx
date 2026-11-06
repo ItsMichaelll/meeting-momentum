@@ -8,18 +8,19 @@ type Meeting = {
   id: string;
   title: string;
   startsAt: string;
-  status: "scheduled" | "completed" | "cancelled";
+  endsAt: string;
 };
 
 // Meeting card component to display meeting details from props passed down
-function MeetingCard({ meeting }: { meeting: Meeting }) {
+function MeetingCard({meeting}: {meeting: Meeting}) {
   return (
     <article className="meeting-card">
       <h2>{meeting.title}</h2>
       <p>{new Date(meeting.startsAt).toLocaleString()}</p>
-      <p>Status: {meeting.status}</p>
+      <p>Expected Duration: {" "} {(new Date(meeting.endsAt).getTime() - new Date(meeting.startsAt).getTime()) / 3600000}{" "}hours</p>
     </article>
   );
+  // {" "} is a space
 }
 
 export function MeetingsContent() {
@@ -27,12 +28,14 @@ export function MeetingsContent() {
   const [error, setError] = useState("");
   const [meetings, setMeetings] = useState<Meeting[]>([
     {
-      id: "meeting-123",
+      id: "1",
       title: "Sprint planning",
       startsAt: "2026-11-12T15:00:00Z",
-      status: "scheduled",
+      endsAt: "2026-11-12T18:00:00Z"
     }
   ]);
+
+  const [loading, setLoading] = useState(true);
   
   useEffect(() => {
     const controller = new AbortController();
@@ -51,6 +54,12 @@ export function MeetingsContent() {
               ? err.message
               : "We couldn't load meetings. Please try again.",
           );
+      })
+      .finally(() => {
+        // No longer loading by the end of fetchMeetings
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       });
 
     return () => controller.abort();
@@ -58,17 +67,23 @@ export function MeetingsContent() {
   return (
     <main id="main-content" className="page-width empty-page">
       <h1>Meetings</h1>
-      {error && (
-        <p className="auth-alert" role="alert">
-          {error}
-        </p>
-      )}
 
-      <ul>
-        {meetings.map((meeting) => (
-          <MeetingCard key={meeting.id} meeting={meeting} />
-        ))}
-      </ul>
+      {loading && <p>Loading meetings…</p>}
+
+      {error && (<p className="auth-alert" role="alert">{error}</p>)}
+
+      {/* Add back !error to condition after backend done */}
+      {!loading && (
+      meetings.length === 0 ? (
+        <p>No meetings yet.</p>
+      ) : (
+        <div className="meeting-list">
+          {meetings.map((meeting) => (
+            <MeetingCard key={meeting.id} meeting={meeting} />
+          ))}
+        </div>
+      )
+    )}
 
     </main>
   );
