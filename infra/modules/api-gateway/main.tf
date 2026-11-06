@@ -47,7 +47,7 @@ resource "aws_api_gateway_rest_api" "this" {
             httpMethod           = "POST"
             payloadFormatVersion = "1.0"
             type                 = "HTTP_PROXY"
-            uri                  = var.lambda_invoke_arn
+            uri                  = var.integration_uri
           }
         }
         options = {
