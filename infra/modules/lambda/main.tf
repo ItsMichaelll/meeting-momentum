@@ -66,7 +66,7 @@ resource "aws_iam_role" "momentum" {
 
 }
 resource "aws_iam_role_policy_attachment" "vpc_access" {
-  role       = aws_iam_role.moemntum.name
+  role       = aws_iam_role.momentum.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 }
 data "aws_iam_policy_document" "read_secret" {
@@ -78,7 +78,7 @@ data "aws_iam_policy_document" "read_secret" {
 
 resource "aws_iam_role_policy" "read_secret" {
   name   = "read-db-secret"
-  role   = aws_iam_role.lambda.id
+  role   = aws_iam_role.momentum.id
   policy = data.aws_iam_policy_document.read_secret.json
 }
 
@@ -114,5 +114,9 @@ resource "aws_lambda_function" "this" {
 
   depends_on = [aws_iam_role_policy_attachment.vpc_access]
 }
-
+resource "aws_lambda_function_url" "this" {
+  count              = var.enable_function_url ? 1 : 0
+  function_name      = aws_lambda_function.this.function_name
+  authorization_type = "NONE"
+}
 
