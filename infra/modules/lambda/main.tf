@@ -84,19 +84,21 @@ resource "aws_iam_role_policy" "read_secret" {
 
 
 data "archive_file" "lambda_zip" {
-
+  # Run backend/build_lambda.py before Terraform to include Linux dependencies.
   type        = "zip"
-  source_dir  = var.lambda_source_dir
+  source_dir  = "${path.module}/../../../backend/.lambda-package"
   output_path = "${path.module}/function.zip"
 }
 resource "aws_lambda_function" "this" {
-  filename      = data.archive_file.lambda_zip.output_path
-  function_name = "momentum_lambda_function"
-  role          = aws_iam_role.momentum.arn
-  handler       = "handler.lambda_handler"
-  runtime       = var.runtime
-  memory_size   = var.memory_size
-  timeout       = var.timeout
+  filename         = data.archive_file.lambda_zip.output_path
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  function_name    = "momentum_lambda_function"
+  role             = aws_iam_role.momentum.arn
+  handler          = "Handler.lambda_handler"
+  runtime          = var.runtime
+  architectures    = ["x86_64"]
+  memory_size      = var.memory_size
+  timeout          = var.timeout
 
   vpc_config {
     subnet_ids         = var.private_subnet_ids
@@ -118,5 +120,37 @@ resource "aws_lambda_function_url" "this" {
   count              = var.enable_function_url ? 1 : 0
   function_name      = aws_lambda_function.this.function_name
   authorization_type = "NONE"
+}
+
+# Setup invokes this once after creating a fresh appdb.
+resource "aws_lambda_function" "initialize_schema" {
+  filename         = data.archive_file.lambda_zip.output_path
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  function_name    = "momentum_initialize_schema"
+  role             = aws_iam_role.momentum.arn
+  handler          = "InitSchema.lambda_handler"
+  runtime          = var.runtime
+  architectures    = ["x86_64"]
+  memory_size      = var.memory_size
+  timeout          = 60
+
+  vpc_config {
+    subnet_ids         = var.private_subnet_ids
+    security_group_ids = [aws_security_group.lambda.id]
+  }
+
+  environment {
+    variables = {
+      DB_HOST       = aws_db_instance.this.address
+      DB_PORT       = tostring(aws_db_instance.this.port)
+      DB_NAME       = aws_db_instance.this.db_name
+      DB_SECRET_ARN = aws_db_instance.this.master_user_secret[0].secret_arn
+    }
+  }
+
+  depends_on = [
+    aws_iam_role_policy_attachment.vpc_access,
+    aws_iam_role_policy.read_secret,
+  ]
 }
 

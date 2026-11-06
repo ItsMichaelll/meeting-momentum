@@ -1,0 +1,3 @@
+output "secrets_endpoint_security_group_id" {
+  value = aws_security_group.secrets_endpoint.id
+}

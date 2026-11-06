@@ -40,6 +40,18 @@ jobs:
       # Pull the repo so Terraform files are available
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Also build for destroy because Terraform can evaluate the archive then.
+      - name: Package Lambda dependencies
+        working-directory: backend
+        run: |
+          python build_lambda.py
+          PYTHONPATH=.lambda-package python -c "import psycopg2; print(psycopg2.__version__)"
   
       # Configure AWS creds for Terraform to access AWS
       - name: Configure AWS credentials
@@ -104,6 +116,26 @@ jobs:
       - name: Terraform Apply
         if: ${{ github.event.inputs.action == 'Terraform_apply' }}
         run: terraform apply -auto-approve
+
+      - name: Initialize database schema
+        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        run: |
+          aws lambda invoke \
+            --function-name "$(terraform output -raw schema_initializer_name)" \
+            --invocation-type RequestResponse \
+            --cli-read-timeout 120 \
+            --payload '{}' \
+            schema-result.json > schema-invocation.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          metadata = json.loads(Path("schema-invocation.json").read_text())
+          result = json.loads(Path("schema-result.json").read_text())
+          if metadata.get("FunctionError") or result.get("success") is not True:
+              raise SystemExit("Schema initialization failed: " + json.dumps(result))
+          print(result["message"])
+          PY
 
       # Upload the built site into the bucket Terraform created
       - name: Deploy frontend

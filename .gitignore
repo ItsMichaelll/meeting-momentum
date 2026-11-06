@@ -13,6 +13,11 @@ override.tf.json
 .terraformrc
 terraform.rc
 
+# Generated Lambda package
+backend/.lambda-package/
+infra/modules/lambda/function.zip
+__pycache__/
+
 # Secrets
 *.pem
 *.key

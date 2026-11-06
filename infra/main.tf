@@ -33,10 +33,24 @@ module "cognito" {
   name   = "${var.project_name}-${var.environment}-users-${data.aws_caller_identity.current.account_id}"
 }
 
+module "network" {
+  source     = "./modules/network"
+  name       = "${var.project_name}-${var.environment}"
+  aws_region = var.aws_region
+}
+
 module "lambda" {
   source             = "./modules/lambda"
-  vpc_id             = var.vpc_id
-  private_subnet_ids = var.private_subnet_ids
+  vpc_id             = module.network.vpc_id
+  private_subnet_ids = module.network.private_subnet_ids
+}
+
+resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {
+  security_group_id            = module.network.secrets_endpoint_security_group_id
+  referenced_security_group_id = module.lambda.security_group_id
+  from_port                    = 443
+  to_port                      = 443
+  ip_protocol                  = "tcp"
 }
 
 module "database" {
