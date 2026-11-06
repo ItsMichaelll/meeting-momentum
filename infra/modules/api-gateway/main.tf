@@ -49,6 +49,15 @@ resource "aws_api_gateway_rest_api" "this" {
             uri        = var.integration_uri
           }
         }
+        # this tells api gateway how to call the lambda function for post, same concept as above for get
+        post = {
+          security = [{ Cognito = [] }]
+          x-amazon-apigateway-integration = {
+            httpMethod = "POST"
+            type       = "AWS_PROXY"
+            uri        = var.integration_uri
+          }
+        }
         options = {
           responses = {
             "200" = {
@@ -86,7 +95,8 @@ resource "aws_api_gateway_rest_api" "this" {
     types = ["REGIONAL"]
   }
 }
-resource "aws_lambda_permission" "apigw" {
+
+resource "aws_lambda_permission" "api_gateway" {
   statement_id  = "AllowRestApiInvoke"
   action        = "lambda:InvokeFunction"
   function_name = var.lambda_function_name

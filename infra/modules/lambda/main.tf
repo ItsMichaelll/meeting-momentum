@@ -16,38 +16,6 @@ resource "aws_security_group" "lambda" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 }
-resource "aws_security_group" "db" {
-  name_prefix = "db-sg-"
-  vpc_id      = var.vpc_id
-}
-resource "aws_vpc_security_group_ingress_rule" "db_from_lambda" {
-  security_group_id            = aws_security_group.db.id
-  referenced_security_group_id = aws_security_group.lambda.id
-  from_port                    = 5432
-  to_port                      = 5432
-  ip_protocol                  = "tcp"
-}
-resource "aws_db_subnet_group" "this" {
-  name       = "app-db-subnets"
-  subnet_ids = var.private_subnet_ids
-}
-
-resource "aws_db_instance" "this" {
-  identifier             = "app-db"
-  engine                 = "postgres"
-  engine_version         = "16"
-  instance_class         = "db.t4g.micro"
-  allocated_storage      = 20
-  db_name                = "appdb"
-  username               = "app_admin"
-  db_subnet_group_name   = aws_db_subnet_group.this.name
-  vpc_security_group_ids = [aws_security_group.db.id]
-  publicly_accessible    = false
-  skip_final_snapshot    = false
-
-
-  manage_master_user_password = true
-}
 data "aws_iam_policy_document" "assume_role" {
   statement {
     effect = "Allow"
@@ -72,7 +40,7 @@ resource "aws_iam_role_policy_attachment" "vpc_access" {
 data "aws_iam_policy_document" "read_secret" {
   statement {
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_db_instance.this.master_user_secret[0].secret_arn]
+    resources = [var.db_secret_arn]
   }
 }
 
@@ -107,10 +75,10 @@ resource "aws_lambda_function" "this" {
 
   environment {
     variables = {
-      DB_HOST       = aws_db_instance.this.address
-      DB_PORT       = tostring(aws_db_instance.this.port)
-      DB_NAME       = aws_db_instance.this.db_name
-      DB_SECRET_ARN = aws_db_instance.this.master_user_secret[0].secret_arn
+      DB_HOST       = var.db_host
+      DB_PORT       = tostring(var.db_port)
+      DB_NAME       = var.db_name
+      DB_SECRET_ARN = var.db_secret_arn
     }
   }
 
@@ -141,10 +109,10 @@ resource "aws_lambda_function" "initialize_schema" {
 
   environment {
     variables = {
-      DB_HOST       = aws_db_instance.this.address
-      DB_PORT       = tostring(aws_db_instance.this.port)
-      DB_NAME       = aws_db_instance.this.db_name
-      DB_SECRET_ARN = aws_db_instance.this.master_user_secret[0].secret_arn
+      DB_HOST       = var.db_host
+      DB_PORT       = tostring(var.db_port)
+      DB_NAME       = var.db_name
+      DB_SECRET_ARN = var.db_secret_arn
     }
   }
 

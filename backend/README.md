@@ -20,6 +20,15 @@ does not initialize tables or implement the meeting API.
 
 ## Initialize appdb
 
+The Terraform database module owns `app-db`, its private subnet group, and its
+security group. Both Lambdas receive connection settings from that module.
+RDS manages the password in Secrets Manager, so Setup no longer needs the
+`TF_VAR_DB_USERNAME` and `TF_VAR_DB_PASSWORD` GitHub secrets.
+
+`infra/moved.tf` preserves the database previously owned by the Lambda module.
+The old duplicate `meeting-momentum-dev-db` is no longer configured; review the
+Terraform plan before applying, because it will be deleted if present in state.
+
 Setup invokes the separate `momentum_initialize_schema` Lambda after Terraform
 apply. It uses the same database connection settings and private network as the
 meeting Lambda, and executes the packaged `db/schema.sql` against `appdb`.

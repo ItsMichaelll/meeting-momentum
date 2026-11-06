@@ -26,7 +26,7 @@ variable "db_allocated_storage" {
 variable "db_name" {
   description = "Initial database created on the instance (letters, digits and underscores only)."
   type        = string
-  default     = "meeting_momentum"
+  default     = "appdb"
 }
 
 variable "db_engine" {
@@ -38,7 +38,7 @@ variable "db_engine" {
 variable "db_engine_version" {
   description = "PostgreSQL engine version."
   type        = string
-  default     = "18"
+  default     = "16"
 }
 
 variable "db_instance_class" {
@@ -48,20 +48,9 @@ variable "db_instance_class" {
 }
 
 variable "db_username" {
-  description = "Master username. Supplied by the workflow from secrets.TF_VAR_DB_USERNAME."
+  description = "Master username; RDS manages the password in Secrets Manager."
   type        = string
-  sensitive   = true
-}
-
-variable "db_password" {
-  description = "Master password. Supplied by the workflow from secrets.TF_VAR_DB_PASSWORD."
-  type        = string
-  sensitive   = true
-
-  validation {
-    condition     = length(var.db_password) >= 8 && !can(regex("[/@\" ']", var.db_password))
-    error_message = "db_password m at least 8 characters and must not contain /, @, \", ' or spaces (RDS restriction)."
-  }
+  default     = "app_admin"
 }
 
 variable "db_parameter_group_name" {
