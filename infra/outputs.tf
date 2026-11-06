@@ -13,6 +13,16 @@ output "api_invoke_url" {
   value       = module.api_gateway.invoke_url
 }
 
+output "db_endpoint" {
+  description = "RDS endpoint (host:port) for the backend Lambdas."
+  value       = module.database.endpoint
+}
+
+output "db_name" {
+  description = "Name of the application database on the RDS instance."
+  value       = module.database.name
+}
+
 output "user_pool_id" {
   description = "Cognito user pool ID."
   value       = module.cognito.user_pool_id
