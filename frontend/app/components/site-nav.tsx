@@ -1,7 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+import { getCurrentUser, signOut } from "aws-amplify/auth";
+import { configureAuth } from "../lib/auth";
 
 const links = [
   { href: "/", label: "Home" },
@@ -11,17 +14,68 @@ const links = [
 
 export function SiteNav() {
   const pathname = usePathname();
+  const router = useRouter();
+  const [signedIn, setSignedIn] = useState(false);
+  const [pending, setPending] = useState(false);
+  useEffect(() => {
+    let active = true;
+    async function check() {
+      try {
+        await configureAuth();
+        await getCurrentUser();
+        if (active) setSignedIn(true);
+      } catch {
+        if (active) setSignedIn(false);
+      }
+    }
+    void check();
+    window.addEventListener("auth-change", check);
+    return () => {
+      active = false;
+      window.removeEventListener("auth-change", check);
+    };
+  }, []);
+  async function logout() {
+    if (pending) return;
+    setPending(true);
+    try {
+      await signOut();
+      setSignedIn(false);
+      router.push("/");
+    } finally {
+      setPending(false);
+    }
+  }
   return (
     <nav className="site-nav" aria-label="Main navigation">
-      {links.map(({ href, label }) => (
-        <Link
-          key={href}
-          href={href}
-          aria-current={pathname === href ? "page" : undefined}
+      {links
+        .filter(({ href }) => signedIn || href === "/")
+        .map(({ href, label }) => (
+          <Link
+            key={href}
+            href={href}
+            aria-current={pathname === href ? "page" : undefined}
+          >
+            {label}
+          </Link>
+        ))}
+      {signedIn ? (
+        <button
+          type="button"
+          className="nav-signout"
+          disabled={pending}
+          onClick={() => void logout()}
         >
-          {label}
+          {pending ? "Signing out…" : "Sign out"}
+        </button>
+      ) : (
+        <Link
+          href="/sign-in/"
+          aria-current={pathname === "/sign-in/" ? "page" : undefined}
+        >
+          Sign in
         </Link>
-      ))}
+      )}
     </nav>
   );
 }

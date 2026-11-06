@@ -108,7 +108,9 @@ jobs:
       # Upload the built site into the bucket Terraform created
       - name: Deploy frontend
         if: ${{ github.event.inputs.action == 'Terraform_apply' }}
-        run: aws s3 sync ../frontend/out "s3://$(terraform output -raw frontend_bucket)" --delete
+        run: |
+          printf '{"userPoolId":"%s","userPoolClientId":"%s","apiUrl":"%s"}\n' "$(terraform output -raw user_pool_id)" "$(terraform output -raw user_pool_client_id)" "$(terraform output -raw api_invoke_url)" > ../frontend/out/auth-config.json
+          aws s3 sync ../frontend/out "s3://$(terraform output -raw frontend_bucket)" --delete
 
       # Destroy resources in AWS when destroying
       - name: Terraform Destroy

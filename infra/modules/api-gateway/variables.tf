@@ -15,6 +15,11 @@ variable "integration_uri" {
   type        = string
 }
 
+variable "user_pool_arn" {
+  description = "ARN of the Cognito user pool used to authorize requests."
+  type        = string
+}
+
 variable "rest_api_path" {
   description = "Path exposed by API Gateway."
   type        = string

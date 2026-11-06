@@ -38,7 +38,7 @@ variable "db_engine" {
 variable "db_engine_version" {
   description = "PostgreSQL engine version."
   type        = string
-  default = "18"
+  default     = "18"
 }
 
 variable "db_instance_class" {

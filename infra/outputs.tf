@@ -22,3 +22,18 @@ output "db_name" {
   description = "Name of the application database on the RDS instance."
   value       = module.database.name
 }
+
+output "user_pool_id" {
+  description = "Cognito user pool ID."
+  value       = module.cognito.user_pool_id
+}
+
+output "user_pool_arn" {
+  description = "Cognito user pool ARN."
+  value       = module.cognito.user_pool_arn
+}
+
+output "user_pool_client_id" {
+  description = "Public browser app client ID."
+  value       = module.cognito.user_pool_client_id
+}

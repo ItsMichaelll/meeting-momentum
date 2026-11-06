@@ -1,97 +1,244 @@
--- Meeting Momentum relational schema (PostgreSQL 13+ for built-in gen_random_uuid()).
--- Idempotent: safe to run on every Setup.
-
+-- Meeting Momentum: initial PostgreSQL application schema.
+-- Run once against an EMPTY application database using a migration role.
+-- Execute once through a migration runner; existing databases need ALTER migrations.
+-- PostgreSQL 14+; no extensions or conferencing-provider dependencies.
 BEGIN;
 
-CREATE TABLE IF NOT EXISTS users (
-    id          uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
-    cognito_sub varchar(64)  NOT NULL UNIQUE,
-    email       varchar(320) NOT NULL UNIQUE
+CREATE TABLE users (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    cognito_sub text NOT NULL UNIQUE CHECK (btrim(cognito_sub) <> ''),
+    display_name text NOT NULL CHECK (btrim(display_name) <> ''),
+    email text NOT NULL CHECK (btrim(email) <> ''),
+    user_type text NOT NULL DEFAULT 'team_member'
+        CHECK (user_type IN ('meeting_owner', 'team_member')),
+    notification_email text,
+    notifications_enabled boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (notification_email IS NULL OR btrim(notification_email) <> ''),
+    CHECK (NOT notifications_enabled OR notification_email IS NOT NULL)
 );
 
-CREATE TABLE IF NOT EXISTS meetings (
-    id              uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
-    host_id         uuid         NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
-    title           varchar(200) NOT NULL,
-    status          varchar(20)  NOT NULL DEFAULT 'scheduled'
-                    CHECK (status IN ('scheduled', 'completed', 'cancelled')),
-    description     text,        -- meeting agenda
-    notes           text,        -- editable meeting notes
-    scheduled_start timestamptz  NOT NULL,
-    scheduled_end   timestamptz,
-    actual_start    timestamptz,
-    actual_end      timestamptz,
-    zoom_session_id varchar(100),
-    CHECK (scheduled_end IS NULL OR scheduled_end >= scheduled_start),
-    CHECK (actual_end IS NULL OR actual_start IS NULL OR actual_end >= actual_start)
+CREATE TABLE meetings (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    title text NOT NULL CHECK (btrim(title) <> ''),
+    description text NOT NULL DEFAULT '',
+    agenda text NOT NULL DEFAULT '',
+    notes text NOT NULL DEFAULT '',
+    starts_at timestamptz NOT NULL,
+    ends_at timestamptz,
+    status text NOT NULL DEFAULT 'scheduled'
+        CHECK (status IN ('scheduled', 'completed', 'cancelled')),
+    archived_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (ends_at IS NULL OR ends_at > starts_at)
 );
 
-CREATE TABLE IF NOT EXISTS meeting_participants (
-    meeting_id uuid        NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
-    user_id    uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    role       varchar(20) NOT NULL DEFAULT 'member'
-               CHECK (role IN ('owner', 'member')),
-    joined_at  timestamptz,
-    left_at    timestamptz,
-    PRIMARY KEY (meeting_id, user_id),
-    CHECK (left_at IS NULL OR joined_at IS NULL OR left_at >= joined_at)
+-- Membership, not attendance intervals. Rejoining does not create another row.
+-- Include the owner as a participant when creating the meeting, in one transaction.
+CREATE TABLE meeting_participants (
+    meeting_id uuid NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    added_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (meeting_id, user_id)
 );
 
-CREATE TABLE IF NOT EXISTS decisions (
-    id           uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
-    meeting_id   uuid         NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
-    title        varchar(200) NOT NULL,
-    description  text,
-    date_created timestamptz  NOT NULL DEFAULT now()
+CREATE TABLE decisions (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    meeting_id uuid NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+    author_id uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    description text NOT NULL CHECK (btrim(description) <> ''),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- "Overdue" is computed, not stored: status <> 'done' AND due_date < now().
-CREATE TABLE IF NOT EXISTS action_items (
-    id              uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
-    meeting_id      uuid         NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
-    assignee_id     uuid         REFERENCES users (id) ON DELETE SET NULL,
-    title           varchar(200) NOT NULL,
-    description     text,
-    status          varchar(20)  NOT NULL DEFAULT 'open'
-                    CHECK (status IN ('open', 'in_progress', 'done')),
-    date_created    timestamptz  NOT NULL DEFAULT now(),
-    due_date        timestamptz,
-    completion_date timestamptz,
-    CHECK ((status = 'done') = (completion_date IS NOT NULL))
+-- S3 stores bytes; PostgreSQL stores references and upload metadata.
+CREATE TABLE uploaded_files (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    meeting_id uuid NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+    uploaded_by uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    kind text NOT NULL CHECK (kind IN ('recording', 'document')),
+    original_name text NOT NULL CHECK (btrim(original_name) <> ''),
+    content_type text NOT NULL CHECK (btrim(content_type) <> ''),
+    size_bytes bigint CHECK (size_bytes >= 0),
+    duration_seconds numeric(12,3) CHECK (duration_seconds >= 0),
+    s3_bucket text NOT NULL CHECK (btrim(s3_bucket) <> ''),
+    s3_key text NOT NULL CHECK (btrim(s3_key) <> ''),
+    upload_status text NOT NULL DEFAULT 'pending'
+        CHECK (upload_status IN ('pending', 'uploaded', 'failed')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (s3_bucket, s3_key),
+    UNIQUE (id, meeting_id)
 );
 
-CREATE TABLE IF NOT EXISTS recordings (
-    id               uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
-    meeting_id       uuid        NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
-    s3_key           text        NOT NULL UNIQUE,
-    status           varchar(20) NOT NULL DEFAULT 'uploaded'
-                     CHECK (status IN ('uploaded', 'transcribing', 'transcribed', 'failed')),
-    duration_seconds integer     CHECK (duration_seconds IS NULL OR duration_seconds >= 0)
+-- One row per AI attempt. Keep original and human-reviewed text separately.
+-- Transcript timing/speaker JSON can live in a private S3 object referenced below.
+CREATE TABLE ai_results (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    meeting_id uuid NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+    requested_by uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    kind text NOT NULL CHECK (kind IN ('transcript', 'summary')),
+    service text NOT NULL,
+    model_id text,
+    input_file_id uuid,
+    input_result_id uuid,
+    input_text text,
+    external_job_id text,
+    processing_status text NOT NULL DEFAULT 'queued'
+        CHECK (processing_status IN ('queued', 'processing', 'succeeded', 'failed')),
+    result_text text,
+    result_s3_bucket text,
+    result_s3_key text,
+    error_message text,
+    review_status text NOT NULL DEFAULT 'pending'
+        CHECK (review_status IN ('pending', 'approved', 'rejected')),
+    reviewed_text text,
+    reviewed_by uuid REFERENCES users(id) ON DELETE RESTRICT,
+    reviewed_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (id, meeting_id),
+    FOREIGN KEY (input_file_id, meeting_id)
+        REFERENCES uploaded_files(id, meeting_id) ON DELETE RESTRICT,
+    FOREIGN KEY (input_result_id, meeting_id)
+        REFERENCES ai_results(id, meeting_id) ON DELETE RESTRICT,
+    CHECK (input_result_id IS NULL OR input_result_id <> id),
+    CHECK (
+        (kind = 'transcript' AND service = 'transcribe' AND input_file_id IS NOT NULL)
+        OR (kind = 'summary' AND service = 'bedrock'
+            AND input_text IS NOT NULL AND btrim(input_text) <> '')
+    ),
+    CHECK (processing_status <> 'succeeded'
+        OR (result_text IS NOT NULL AND btrim(result_text) <> '')),
+    CHECK (processing_status <> 'failed'
+        OR (error_message IS NOT NULL AND btrim(error_message) <> '')),
+    CHECK ((result_s3_bucket IS NULL AND result_s3_key IS NULL)
+        OR (result_s3_bucket IS NOT NULL AND btrim(result_s3_bucket) <> ''
+            AND result_s3_key IS NOT NULL AND btrim(result_s3_key) <> '')),
+    CHECK (
+        (review_status = 'pending' AND reviewed_by IS NULL AND reviewed_at IS NULL)
+        OR (review_status IN ('approved', 'rejected')
+            AND processing_status = 'succeeded'
+            AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL)
+    ),
+    CHECK (review_status <> 'approved'
+        OR (reviewed_text IS NOT NULL AND btrim(reviewed_text) <> ''))
 );
 
-CREATE TABLE IF NOT EXISTS transcripts (
-    id           uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
-    recording_id uuid        NOT NULL REFERENCES recordings (id) ON DELETE CASCADE,
-    content      text,
-    status       varchar(20) NOT NULL DEFAULT 'pending_review'
-                 CHECK (status IN ('pending_review', 'approved', 'failed'))
+-- Suggestions are not assignments. NULL owner/date means unresolved, not invented.
+CREATE TABLE action_item_drafts (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    meeting_id uuid NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+    source_result_id uuid NOT NULL,
+    original_description text NOT NULL CHECK (btrim(original_description) <> ''),
+    suggested_owner_text text,
+    suggested_due_text text,
+    description text NOT NULL CHECK (btrim(description) <> ''),
+    assignee_id uuid REFERENCES users(id) ON DELETE RESTRICT,
+    due_at timestamptz,
+    review_status text NOT NULL DEFAULT 'pending'
+        CHECK (review_status IN ('pending', 'accepted', 'rejected')),
+    reviewed_by uuid REFERENCES users(id) ON DELETE RESTRICT,
+    reviewed_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (id, meeting_id),
+    FOREIGN KEY (source_result_id, meeting_id)
+        REFERENCES ai_results(id, meeting_id) ON DELETE RESTRICT,
+    CHECK (
+        (review_status = 'pending' AND reviewed_by IS NULL AND reviewed_at IS NULL)
+        OR (review_status IN ('accepted', 'rejected')
+            AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL)
+    ),
+    CHECK (review_status <> 'accepted' OR (assignee_id IS NOT NULL AND due_at IS NOT NULL))
 );
 
--- One summary per transcript.
-CREATE TABLE IF NOT EXISTS summaries (
-    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    transcript_id uuid NOT NULL UNIQUE REFERENCES transcripts (id) ON DELETE CASCADE,
-    summary_text  text NOT NULL
+CREATE TABLE action_items (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    meeting_id uuid NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+    created_by uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    assignee_id uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    description text NOT NULL CHECK (btrim(description) <> ''),
+    due_at timestamptz NOT NULL,
+    status text NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'in_progress', 'completed', 'cancelled')),
+    progress_notes text NOT NULL DEFAULT '',
+    completed_at timestamptz,
+    source_draft_id uuid UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (source_draft_id, meeting_id)
+        REFERENCES action_item_drafts(id, meeting_id) ON DELETE RESTRICT,
+    CHECK ((status = 'completed' AND completed_at IS NOT NULL)
+        OR (status <> 'completed' AND completed_at IS NULL)),
+    CHECK (completed_at IS NULL OR completed_at >= created_at)
 );
 
--- Foreign-key lookups (Postgres does not index FK columns automatically).
-CREATE INDEX IF NOT EXISTS idx_meetings_host_id             ON meetings (host_id);
-CREATE INDEX IF NOT EXISTS idx_meetings_scheduled_start     ON meetings (scheduled_start);
-CREATE INDEX IF NOT EXISTS idx_meeting_participants_user_id ON meeting_participants (user_id);
-CREATE INDEX IF NOT EXISTS idx_decisions_meeting_id         ON decisions (meeting_id);
-CREATE INDEX IF NOT EXISTS idx_action_items_meeting_id      ON action_items (meeting_id);
-CREATE INDEX IF NOT EXISTS idx_action_items_assignee_status ON action_items (assignee_id, status);
-CREATE INDEX IF NOT EXISTS idx_recordings_meeting_id        ON recordings (meeting_id);
-CREATE INDEX IF NOT EXISTS idx_transcripts_recording_id     ON transcripts (recording_id);
+-- Tracks intended delivery and its AWS schedule; it does not send notifications.
+CREATE TABLE reminders (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    action_item_id uuid NOT NULL REFERENCES action_items(id) ON DELETE RESTRICT,
+    recipient_id uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    scheduled_for timestamptz NOT NULL,
+    scheduler_name text UNIQUE,
+    status text NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'scheduled', 'sent', 'failed', 'cancelled')),
+    sent_at timestamptz,
+    error_message text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (action_item_id, recipient_id, scheduled_for),
+    CHECK ((status = 'sent' AND sent_at IS NOT NULL)
+        OR (status <> 'sent' AND sent_at IS NULL)),
+    CHECK (status <> 'scheduled'
+        OR (scheduler_name IS NOT NULL AND btrim(scheduler_name) <> '')),
+    CHECK (status <> 'failed'
+        OR (error_message IS NOT NULL AND btrim(error_message) <> ''))
+);
+
+CREATE INDEX meetings_owner_start_idx ON meetings (owner_id, starts_at DESC);
+CREATE INDEX meetings_start_idx ON meetings (starts_at DESC);
+CREATE INDEX participants_user_idx ON meeting_participants (user_id, meeting_id);
+CREATE INDEX decisions_meeting_idx ON decisions (meeting_id, created_at);
+CREATE INDEX files_meeting_idx ON uploaded_files (meeting_id);
+CREATE INDEX ai_results_meeting_idx ON ai_results (meeting_id, created_at DESC);
+CREATE INDEX ai_results_input_file_idx ON ai_results (input_file_id);
+CREATE INDEX ai_results_input_result_idx ON ai_results (input_result_id);
+CREATE INDEX drafts_source_idx ON action_item_drafts (source_result_id);
+CREATE INDEX drafts_meeting_review_idx ON action_item_drafts (meeting_id, review_status);
+CREATE INDEX action_items_meeting_idx ON action_items (meeting_id);
+CREATE INDEX action_items_assignee_due_idx ON action_items (assignee_id, due_at)
+    WHERE status IN ('open', 'in_progress');
+CREATE INDEX reminders_action_idx ON reminders (action_item_id);
+
+-- Let the database maintain updated_at, rather than relying on every API handler.
+CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.updated_at = clock_timestamp();
+    RETURN NEW;
+END;
+$$;
+
+DO $$
+DECLARE
+    table_name text;
+BEGIN
+    FOREACH table_name IN ARRAY ARRAY[
+        'users', 'meetings', 'decisions', 'uploaded_files', 'ai_results',
+        'action_item_drafts', 'action_items', 'reminders'
+    ] LOOP
+        EXECUTE format('CREATE TRIGGER maintain_updated_at BEFORE UPDATE ON %I '
+            'FOR EACH ROW EXECUTE FUNCTION set_updated_at()', table_name);
+    END LOOP;
+END;
+$$;
+
+-- Overdue is calculated from time, not persisted as a status that becomes stale.
+CREATE VIEW overdue_action_items AS
+SELECT * FROM action_items
+WHERE status IN ('open', 'in_progress') AND due_at < now();
 
 COMMIT;
