@@ -4,11 +4,7 @@ variable "runtime" {
   default     = "python3.12"
 }
 
-variable "log_retention_days" {
-  description = "CloudWatch log retention in days"
-  type        = number
-  default     = 14
-}
+
 variable "timeout" {
   description = "Timeout in seconds"
   type        = number
@@ -28,5 +24,12 @@ variable "enable_function_url" {
 variable "lambda_source_dir"{
     description = "path for backend directory"
     type        = string
-    default     = "meeting-momentum/backend/Handler.py"
+    default     = "./backend/Handler.py"
+}
+variable "vpc_id" {
+  type = string
+}
+
+variable "private_subnet_ids" {
+  type = list(string)
 }
