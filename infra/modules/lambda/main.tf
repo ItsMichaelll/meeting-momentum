@@ -20,7 +20,13 @@ data "aws_iam_policy_document" "assume_role" {
 resource "aws_iam_role" "momentum" {
   name               = "lambda_execution_role"
   assume_role_policy = data.aws_iam_policy_document.assume_role.json
+  
 }
+resource "aws_iam_role_policy_attachment" "basic_execution" {
+  role       = aws_iam_role.lambda.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
 resource "aws_cloudwatch_log_group" "log" {
   name              = "/aws/lambda/momentum_lambda_function"
   retention_in_days = var.log_retention_days
@@ -48,7 +54,12 @@ resource "aws_lambda_function" "this"{
 
   depends_on = [
     aws_iam_role_policy_attachment.basic_execution,
-    
+    aws_cloudwatch_log_group.lambda,
   ]
+}
+resource "aws_lambda_function_url" "this" {
+  count              = var.enable_function_url ? 1 : 0
+  function_name      = aws_lambda_function.this.function_name
+  authorization_type = "NONE" # change to "AWS_IAM" to require signed requests
 }
 
