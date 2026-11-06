@@ -35,7 +35,7 @@ data "archive_file" "lambda_zip"{
 
     type        = "zip"
     source_dir  =   file("${path.root}/backend/Handler.py")
-    output_path = file("${path.root}/function.zip")
+    output_path = file("${path.root}/backend/function.zip")
 }
 resource "aws_lambda_function" "this"{
     filename        = data.archive_file.lambda_zip.output_path
