@@ -37,3 +37,19 @@ output "user_pool_client_id" {
   description = "Public browser app client ID."
   value       = module.cognito.user_pool_client_id
 }
+
+
+output "lambda_function_name" {
+  description = "name of the lambda function"
+  value       = module.lambda.function_name
+
+}
+output "lambda_function_arn" {
+  description = "arn for lambda function"
+  value       = module.lambda.function_arn
+}
+
+output "lambda_function_url" {
+  description = "url for lambda function route"
+  value       = module.lambda.function_url
+}

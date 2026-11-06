@@ -44,10 +44,9 @@ resource "aws_api_gateway_rest_api" "this" {
         get = {
           security = [{ Cognito = [] }]
           x-amazon-apigateway-integration = {
-            httpMethod           = "GET"
-            payloadFormatVersion = "1.0"
-            type                 = "HTTP_PROXY"
-            uri                  = var.integration_uri
+            httpMethod = "POST"
+            type       = "AWS_PROXY "
+            uri        = var.integration_uri
           }
         }
         options = {
@@ -86,6 +85,13 @@ resource "aws_api_gateway_rest_api" "this" {
   endpoint_configuration {
     types = ["REGIONAL"]
   }
+}
+resource "aws_lambda_permission" "apigw" {
+  statement_id  = "AllowRestApiInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = var.lambda_function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.this.execution_arn}/*/GET${var.rest_api_path}"
 }
 
 resource "aws_api_gateway_deployment" "this" {
