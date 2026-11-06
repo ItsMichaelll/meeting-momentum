@@ -62,6 +62,12 @@ jobs:
       - name: Load sample data
         run: psql -X -v ON_ERROR_STOP=1 -f backend/db/seed.sql
 
+      - name: Test Setup verification behavior
+        run: python3 -m unittest discover -s backend/tests -v
+
+      - name: Verify sample-data minimums
+        run: python3 .github/scripts/check_seed.py
+
   terraform:
     name: Terraform checks
     runs-on: ubuntu-latest
@@ -85,13 +91,23 @@ jobs:
           terraform_wrapper: false
 
       - name: Check formatting
-        run: terraform fmt -check -recursive
+        id: formatting
+        continue-on-error: true
+        run: |
+          if ! terraform fmt -check -diff -recursive; then
+            echo '::error title=Terraform formatting::Run terraform -chdir=infra fmt -recursive, review the diff, then commit the formatted files.'
+            exit 1
+          fi
 
       - name: Initialize without AWS state backend
         run: terraform init -backend=false -input=false -lockfile=readonly
 
       - name: Validate configuration
         run: terraform validate -no-color
+
+      - name: Require formatting check
+        if: always() && steps.formatting.outcome == 'failure'
+        run: exit 1
 
   frontend:
     name: Frontend checks
@@ -119,13 +135,52 @@ jobs:
           cache-dependency-path: frontend/pnpm-lock.yaml
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        id: install
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/frontend-checks"
+          set -o pipefail
+          pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/frontend-checks/install.log"
 
       - name: Lint
-        run: pnpm lint
+        id: lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          pnpm exec eslint . --format json --output-file "$RUNNER_TEMP/frontend-checks/eslint.json" 2>&1 | tee "$RUNNER_TEMP/frontend-checks/lint.log"
 
       - name: Typecheck
-        run: pnpm typecheck
+        id: typecheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          pnpm typecheck --pretty false 2>&1 | tee "$RUNNER_TEMP/frontend-checks/typecheck.log"
 
       - name: Build static site
-        run: pnpm build
+        id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          pnpm build 2>&1 | tee "$RUNNER_TEMP/frontend-checks/build.log"
+
+      - name: Frontend results and error annotations
+        if: always()
+        env:
+          CI_LOG_DIR: ${{ runner.temp }}/frontend-checks
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          TYPECHECK_OUTCOME: ${{ steps.typecheck.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: python3 ../.github/scripts/frontend_report.py
+
+      - name: Upload frontend diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-diagnostics
+          path: ${{ runner.temp }}/frontend-checks
+          if-no-files-found: ignore
+          retention-days: 7

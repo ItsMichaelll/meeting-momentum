@@ -1,22 +1,35 @@
-"""Create application tables and sample records once in a fresh database."""
+"""Initialize a fresh database, or verify an existing database without modifying it."""
 
 from pathlib import Path
 
 from Handler import _get_conn
+from VerifySeed import read_counts
 
 
 def lambda_handler(event, context):
-    schema = Path(__file__).with_name("schema.sql").read_text()
-    seed = Path(__file__).with_name("seed.sql").read_text()
+    verify_only = event.get("verify_only", False)
+    if type(verify_only) is not bool:
+        raise ValueError("verify_only must be a boolean")
+
     connection = _get_conn()
     try:
-        # Both SQL files contain their own BEGIN and COMMIT.
+        # Schema and seed each contain their own transaction. Verification reads
+        # committed rows; it never treats the SQL script's presence as evidence.
         connection.autocommit = True
         with connection.cursor() as cursor:
-            cursor.execute(schema)
-            cursor.execute(seed)
+            if not verify_only:
+                cursor.execute(Path(__file__).with_name("schema.sql").read_text())
+                cursor.execute(Path(__file__).with_name("seed.sql").read_text())
+            counts = read_counts(cursor)
     finally:
-        # Closing also rolls back an unfinished transaction if SQL failed.
         connection.close()
 
-    return {"success": True, "message": "Database schema initialized and sample data loaded."}
+    return {
+        "success": True,
+        "message": (
+            "Existing database verified; no schema or seed changes made."
+            if verify_only
+            else "Database schema initialized and sample data verified."
+        ),
+        "counts": counts,
+    }

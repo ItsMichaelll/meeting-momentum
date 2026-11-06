@@ -1,0 +1,4 @@
+# Match the Python 3.12 Lambda runtime; formatting only, no automatic lint fixes.
+target-version = "py312"
+line-length = 88
+extend-exclude = ["backend/.lambda-package", ".terraform", "node_modules"]

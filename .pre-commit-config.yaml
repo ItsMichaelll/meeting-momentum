@@ -1,0 +1,52 @@
+minimum_pre_commit_version: "3.2.0"
+default_install_hook_types: [pre-commit, pre-push]
+
+repos:
+  - repo: local
+    hooks:
+      - id: terraform-format
+        name: Format changed Terraform files
+        entry: terraform fmt
+        language: system
+        files: '^infra/.*\.tf$'
+        stages: [pre-commit]
+
+      - id: prettier-format
+        name: Format web, config and documentation files
+        entry: python3 .github/scripts/format_prettier.py
+        language: system
+        files: '\.(tsx?|jsx?|mjs|cjs|css|json|jsonc|ya?ml|md|mdx)$'
+        stages: [pre-commit]
+
+      - id: python-format
+        name: Format changed Python files
+        entry: ruff format
+        language: python
+        additional_dependencies: [ruff==0.17.4]
+        types: [python]
+        stages: [pre-commit]
+
+      - id: frontend-lint
+        name: Frontend lint
+        entry: pnpm --dir frontend lint
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: frontend-typecheck
+        name: Frontend typecheck
+        entry: pnpm --dir frontend typecheck
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+  - repo: https://github.com/darold/pgFormatter
+    rev: 12b7750c9aff700c8df75d7643ba055e9a7d9311 # v5.11
+    hooks:
+      - id: pg_format
+        name: Format changed PostgreSQL files
+        files: '\.sql$'
+        args: [--inplace, --no-rcfile, --no-extra-line, --redundant-parenthesis]
+        stages: [pre-commit]

@@ -15,8 +15,8 @@ The Setup workflow builds the package automatically before Terraform runs and
 checks that the driver imports on its Linux runner. Generated files are ignored
 by Git. Rebuild whenever the handler or requirements change.
 
-The handler currently tests connectivity using `SELECT now()`; packaging it
-does not initialize tables or implement the meeting API.
+The handler provides authenticated meeting GET/POST operations. Setup uses a
+separate initializer to create the schema and load sample records.
 
 ## Initialize appdb
 
@@ -29,12 +29,18 @@ RDS manages the password in Secrets Manager, so Setup no longer needs the
 The old duplicate `meeting-momentum-dev-db` is no longer configured; review the
 Terraform plan before applying, because it will be deleted if present in state.
 
-Setup invokes the separate `momentum_initialize_schema` Lambda after Terraform
-apply. It uses the same database connection settings and private network as the
-meeting Lambda, and executes the packaged `db/schema.sql` against `appdb`.
-Setup checks the invocation result and stops if initialization fails.
+Setup invokes `momentum_initialize_schema` after apply. Fresh Setup executes the
+packaged schema and seed, queries the resulting database counts, and fails if
+required sample-data minimums are missing. The workflow log and job summary show
+those counts, not hardcoded expected totals.
 
-This is intentionally a one-time initializer for an empty database. Running
-Setup again against initialized tables fails; no migration tracking or table
-existence checks are implemented yet. It creates tables, constraints, indexes,
-triggers, and the overdue view, but does not insert sample records.
+For an existing database, select the verification-only checkbox. This invokes
+with `{"verify_only": true}` and reads counts without replaying table creation or
+seed inserts. It does not migrate an old schema or add missing sample records.
+
+`backend/VerifySeed.py` contains the shared SQL and minimum-count checks used by
+Lambda and database CI. Run the credential-free Setup/reporting unit tests with:
+
+```sh
+python3 -m unittest discover -s backend/tests -v
+```

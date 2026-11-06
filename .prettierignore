@@ -1,0 +1,10 @@
+# Dependency lockfiles and generated output are maintained by their tools.
+**/pnpm-lock.yaml
+**/node_modules/
+**/.next/
+**/out/
+**/.terraform/
+backend/.lambda-package/
+**/auth-config.json
+.env*
+**/.env*

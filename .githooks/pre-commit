@@ -1,0 +1,3 @@
+#!/bin/sh
+# Meeting Momentum shared hook; pre-commit manages staged-file safety.
+exec python3 .github/scripts/hook_runner.py pre-commit

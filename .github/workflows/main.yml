@@ -1,60 +1,123 @@
-name: "meeting momentum"
+name: meeting momentum
 
-# Defines when the workflow will run
 on:
-  # Manual trigger using GitHub Actions UI
   workflow_dispatch:
     inputs:
-      # Input parameter to choose between apply or destroy actions
       action:
-        description: 'Terraform Action to Perform'
+        description: Terraform action
         type: choice
-        options:
-        - Terraform_apply
-        - Terraform_destroy
-
+        required: true
+        options: [Terraform_apply, Terraform_destroy]
       env:
-        description: 'Environment to Use'
+        description: Environment to use
         required: true
         type: environment
-
-      # Checkbox to prevent initializing already existing database. Default (unchecked) is reinitializing
       skip_schema_initialization:
-        description: 'Skip schema initialization when the database tables already exist'
+        description: Verify existing tables instead of creating schema and sample data
         type: boolean
         default: false
 
-jobs:
+permissions:
+  contents: read
 
+# Never cancel Terraform halfway through an apply/destroy or overlap this environment.
+concurrency:
+  group: terraform-${{ inputs.env }}
+  cancel-in-progress: false
+
+jobs:
   terraform:
-    # Job label shows which action was selected
-    name: "Terraform (${{ github.event.inputs.action }})"
-    # Use GitHub-hosted Ubuntu runner
+    name: Terraform (${{ inputs.action }})
     runs-on: ubuntu-latest
-    # Environments
-    environment: ${{ github.event.inputs.env }}
-    # Run every step from the Terraform root module unless a step says otherwise
+    timeout-minutes: 45
+    environment: ${{ inputs.env }}
     defaults:
       run:
         working-directory: infra
+        shell: bash
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_PLUGIN_CACHE_DIR: /home/runner/.terraform.d/plugin-cache
     steps:
-      # Pull the repo so Terraform files are available
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
 
-      # Also build for destroy because Terraform can evaluate the archive then.
+      - name: Cache Linux Lambda package
+        id: package-cache
+        uses: actions/cache@v4
+        with:
+          path: backend/.lambda-package
+          key: ${{ runner.os }}-lambda-py312-v1-${{ hashFiles('backend/*.py', 'backend/requirements.txt', 'backend/db/*.sql') }}
+
+      # Terraform can evaluate the archive even on destroy, so retain packaging there.
       - name: Package Lambda dependencies
+        if: steps.package-cache.outputs.cache-hit != 'true'
         working-directory: backend
+        run: python build_lambda.py
+
+      - name: Verify Lambda package
+        working-directory: backend
+        run: PYTHONPATH=.lambda-package python -c "import psycopg2, Handler, InitSchema, VerifySeed; print('Lambda package imports successfully')"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.16.4
+          terraform_wrapper: false
+
+      - name: Prepare provider cache
+        run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
+
+      - name: Cache Terraform providers
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.terraform.d/plugin-cache
+          key: ${{ runner.os }}-tf-providers-${{ hashFiles('infra/.terraform.lock.hcl') }}
+
+      - name: Setup pnpm
+        if: inputs.action == 'Terraform_apply'
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+
+      - name: Setup Node
+        if: inputs.action == 'Terraform_apply'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Cache frontend build
+        if: inputs.action == 'Terraform_apply'
+        uses: actions/cache@v4
+        with:
+          path: frontend/.next/cache
+          key: ${{ runner.os }}-next-${{ hashFiles('frontend/pnpm-lock.yaml') }}-${{ hashFiles('frontend/app/**', 'frontend/next.config.ts') }}
+          restore-keys: |
+            ${{ runner.os }}-next-${{ hashFiles('frontend/pnpm-lock.yaml') }}-
+
+      - name: Build frontend
+        if: inputs.action == 'Terraform_apply'
+        working-directory: frontend
         run: |
-          python build_lambda.py
-          PYTHONPATH=.lambda-package python -c "import psycopg2; print(psycopg2.__version__)"
-  
-      # Configure AWS creds for Terraform to access AWS
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -diff -recursive
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -62,90 +125,63 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      # Install the specified Terraform version
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          # use_lockfile in backend.tf needs Terraform >= 1.10
-          terraform_version: 1.16.4
-          terraform_wrapper: false
-
-      # Install pnpm at the version pinned in frontend/package.json (packageManager)
-      - name: Setup pnpm
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
-        uses: pnpm/action-setup@v4
-        with:
-          package_json_file: frontend/package.json
-
-      # Install Node for the Next.js build (frontend README requires 20.9+)
-      - name: Setup Node
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-          cache-dependency-path: frontend/pnpm-lock.yaml
-
-      # Build the static export into frontend/out before touching AWS, so a broken build fails fast
-      - name: Build frontend
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
-        working-directory: frontend
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
-
-      # Setup Terraform vars
-      - name: Set Terraform vars
-        run: |
-          echo "TF_VAR_aws_region=${{ vars.AWS_REGION }}" >> $GITHUB_ENV
-          echo "TF_VAR_ec2_key_name=${{ secrets.TF_VAR_EC2_KEY_NAME }}" >> $GITHUB_ENV
-
-      # Initialize providers and backend
       - name: Terraform Init
+        env:
+          STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          STATE_KEY: ${{ secrets.TF_STATE_KEY }}
         run: |
-          terraform init \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
-            -backend-config="key=${{ secrets.TF_STATE_KEY }}" \
-            -backend-config="region=${{ vars.AWS_REGION }}"
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$STATE_BUCKET" \
+            -backend-config="key=$STATE_KEY" \
+            -backend-config="region=$TF_VAR_aws_region"
 
-      # Show the execution plan when applying
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      # Apply this saved plan rather than refreshing and planning a second time.
+      # The plan may contain sensitive values: do not upload it as an artifact.
       - name: Terraform Plan
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
-        run: terraform plan
+        if: inputs.action == 'Terraform_apply'
+        run: time terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-      # Apply changes to AWS when applying
       - name: Terraform Apply
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
-        run: terraform apply -auto-approve
+        if: inputs.action == 'Terraform_apply'
+        run: time terraform apply -input=false -lock-timeout=5m tfplan
 
-      - name: Initialize database schema
-        if: ${{ github.event.inputs.action == 'Terraform_apply' && !inputs.skip_schema_initialization }}
+      - name: Initialize or verify database sample data
+        if: inputs.action == 'Terraform_apply'
+        env:
+          VERIFY_ONLY: ${{ inputs.skip_schema_initialization && 'true' || 'false' }}
         run: |
+          printf '{"verify_only":%s}\n' "$VERIFY_ONLY" > schema-request.json
           aws lambda invoke \
             --function-name "$(terraform output -raw schema_initializer_name)" \
             --invocation-type RequestResponse \
             --cli-read-timeout 120 \
-            --payload '{}' \
+            --payload fileb://schema-request.json \
             schema-result.json > schema-invocation.json
-          python - <<'PY'
-          import json
-          from pathlib import Path
+          python ../.github/scripts/report_seed.py schema-invocation.json schema-result.json
 
-          metadata = json.loads(Path("schema-invocation.json").read_text())
-          result = json.loads(Path("schema-result.json").read_text())
-          if metadata.get("FunctionError") or result.get("success") is not True:
-              raise SystemExit("Schema initialization failed: " + json.dumps(result))
-          print(result["message"])
-          PY
-
-      # Upload the built site into the bucket Terraform created
       - name: Deploy frontend
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        if: inputs.action == 'Terraform_apply'
         run: |
-          printf '{"userPoolId":"%s","userPoolClientId":"%s","apiUrl":"%s"}\n' "$(terraform output -raw user_pool_id)" "$(terraform output -raw user_pool_client_id)" "$(terraform output -raw api_invoke_url)" > ../frontend/out/auth-config.json
+          printf '{"userPoolId":"%s","userPoolClientId":"%s","apiUrl":"%s"}\n' \
+            "$(terraform output -raw user_pool_id)" \
+            "$(terraform output -raw user_pool_client_id)" \
+            "$(terraform output -raw api_invoke_url)" > ../frontend/out/auth-config.json
           aws s3 sync ../frontend/out "s3://$(terraform output -raw frontend_bucket)" --delete
+          printf '\n## Website\n\n%s\n' "$(terraform output -raw website_url)" >> "$GITHUB_STEP_SUMMARY"
 
-      # Destroy resources in AWS when destroying
       - name: Terraform Destroy
-        if: ${{ github.event.inputs.action == 'Terraform_destroy' }}
-        run: terraform destroy -auto-approve
+        if: inputs.action == 'Terraform_destroy'
+        run: time terraform destroy -input=false -auto-approve -lock-timeout=5m
+
+      - name: Explain infrastructure timing
+        if: always()
+        run: |
+          {
+            echo '## Infrastructure timing'
+            echo 'Terraform Apply/Destroy logs include command timings and per-resource waits.'
+            echo 'RDS provisioning and Lambda VPC network-interface cleanup are asynchronous AWS operations and can take minutes.'
+            echo 'The execution role is kept until networking cleanup finishes. Do not force-delete Lambda-managed interfaces or overlap deployments to bypass a wait.'
+          } >> "$GITHUB_STEP_SUMMARY"
