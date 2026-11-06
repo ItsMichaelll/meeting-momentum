@@ -24,7 +24,7 @@ variable "enable_function_url" {
 variable "lambda_source_dir" {
   description = "path for backend directory"
   type        = string
-  default     = "./backend/Handler.py"
+  default     = "../backend/Handler.py"
 }
 variable "vpc_id" {
   type = string

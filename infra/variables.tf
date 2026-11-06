@@ -69,3 +69,10 @@ variable "db_parameter_group_name" {
   type        = string
   default     = null
 }
+variable "vpc_id" {
+  type = string
+}
+
+variable "private_subnet_ids" {
+  type = list(string)
+}
