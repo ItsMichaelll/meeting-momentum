@@ -1,7 +1,7 @@
 terraform {
   required_providers {
     aws = {
-        source = "hashicorp/aws"
+      source = "hashicorp/aws"
     }
   }
 }
@@ -45,7 +45,7 @@ resource "aws_db_instance" "this" {
   publicly_accessible    = false
   skip_final_snapshot    = false
 
- 
+
   manage_master_user_password = true
 }
 data "aws_iam_policy_document" "assume_role" {
@@ -63,7 +63,7 @@ data "aws_iam_policy_document" "assume_role" {
 resource "aws_iam_role" "momentum" {
   name               = "lambda_execution_role"
   assume_role_policy = data.aws_iam_policy_document.assume_role.json
-  
+
 }
 resource "aws_iam_role_policy_attachment" "vpc_access" {
   role       = aws_iam_role.moemntum.name
@@ -83,27 +83,27 @@ resource "aws_iam_role_policy" "read_secret" {
 }
 
 
-data "archive_file" "lambda_zip"{
+data "archive_file" "lambda_zip" {
 
-    type        = "zip"
-    source_dir  =   var.lambda_source_dir
-    output_path = "${path.module}/function.zip"
+  type        = "zip"
+  source_dir  = var.lambda_source_dir
+  output_path = "${path.module}/function.zip"
 }
-resource "aws_lambda_function" "this"{
-    filename        = data.archive_file.lambda_zip.output_path
-    function_name   = "momentum_lambda_function"
-    role            = aws_iam_role.momentum.arn
-    handler         = "handler.lambda_handler"
-    runtime         = var.runtime
-    memory_size     = var.memory_size
-    timeout         = var.timeout
+resource "aws_lambda_function" "this" {
+  filename      = data.archive_file.lambda_zip.output_path
+  function_name = "momentum_lambda_function"
+  role          = aws_iam_role.momentum.arn
+  handler       = "handler.lambda_handler"
+  runtime       = var.runtime
+  memory_size   = var.memory_size
+  timeout       = var.timeout
 
-    vpc_config {
+  vpc_config {
     subnet_ids         = var.private_subnet_ids
     security_group_ids = [aws_security_group.lambda.id]
   }
-    
-    environment {
+
+  environment {
     variables = {
       DB_HOST       = aws_db_instance.this.address
       DB_PORT       = tostring(aws_db_instance.this.port)

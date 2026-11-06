@@ -25,7 +25,7 @@ variable "rest_api_path" {
   type        = string
   default     = "/meetings"
 }
-variable "lambda_function_name"{
+variable "lambda_function_name" {
   description = "name of the lambda function"
   type        = string
   default     = "momentum_lambda_function"

@@ -35,7 +35,7 @@ module "cognito" {
 module "lambda" {
   source = "./modules/lambda"
 }
-  
+
 module "database" {
   source = "./modules/database"
 

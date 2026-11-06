@@ -21,10 +21,10 @@ variable "enable_function_url" {
   default     = false
 }
 
-variable "lambda_source_dir"{
-    description = "path for backend directory"
-    type        = string
-    default     = "./backend/Handler.py"
+variable "lambda_source_dir" {
+  description = "path for backend directory"
+  type        = string
+  default     = "./backend/Handler.py"
 }
 variable "vpc_id" {
   type = string
