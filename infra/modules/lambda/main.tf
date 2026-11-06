@@ -23,7 +23,7 @@ resource "aws_iam_role" "momentum" {
   
 }
 resource "aws_iam_role_policy_attachment" "basic_execution" {
-  role       = aws_iam_role.lambda.name
+  role       = aws_iam_role.momentum.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
