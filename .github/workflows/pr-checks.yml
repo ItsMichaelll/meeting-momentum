@@ -59,6 +59,9 @@ jobs:
       - name: Verify schema constraints
         run: psql -X -v ON_ERROR_STOP=1 -f backend/db/schema.test.sql
 
+      - name: Load sample data
+        run: psql -X -v ON_ERROR_STOP=1 -f backend/db/seed.sql
+
   terraform:
     name: Terraform checks
     runs-on: ubuntu-latest

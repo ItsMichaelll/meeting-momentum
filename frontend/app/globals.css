@@ -994,3 +994,472 @@ svg {
   font-size: 13px;
   line-height: 1.5;
 }
+
+/* Meetings */
+.meetings-page {
+  padding-block: 52px 76px;
+}
+.meetings-page > h1 {
+  margin-bottom: 34px;
+  font: 400 45px/1.2 var(--serif);
+  letter-spacing: -1.3px;
+}
+.meetings-layout {
+  display: grid;
+  grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
+  align-items: start;
+  gap: 44px;
+}
+.meeting-create-panel {
+  padding: 28px;
+  border: 1px solid #e6e9e8;
+  border-radius: 20px;
+  background: #fffefb;
+  box-shadow: 0 8px 28px #23354d06;
+}
+.meeting-panel-icon,
+.meeting-empty-icon {
+  display: grid;
+  place-items: center;
+  color: #426588;
+  background: #e7f2fc;
+  border-radius: 12px;
+}
+.meeting-panel-icon {
+  width: 44px;
+  height: 44px;
+  margin-bottom: 18px;
+}
+.meeting-create-panel h2,
+.meetings-list-heading h2 {
+  font: 400 28px/1.25 var(--serif);
+  letter-spacing: -0.5px;
+}
+.meeting-form {
+  gap: 16px;
+  margin-top: 24px;
+}
+.meeting-form fieldset {
+  display: grid;
+  gap: 19px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.meeting-form input {
+  min-width: 0;
+  max-width: 100%;
+}
+.meeting-optional {
+  color: var(--muted);
+  font-weight: 400;
+}
+.meeting-create-notice {
+  color: #315f3d;
+  font-size: 13px;
+}
+.meeting-create-notice:empty {
+  display: none;
+}
+.meeting-form .auth-submit {
+  margin-top: 2px;
+}
+.meetings-list-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  margin-bottom: 20px;
+}
+.meeting-count {
+  display: grid;
+  place-items: center;
+  min-width: 28px;
+  height: 28px;
+  padding-inline: 7px;
+  border-radius: 50px;
+  background: #e8eef5;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+.meeting-list {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.meeting-card {
+  display: flex;
+  align-items: center;
+  gap: 19px;
+  padding: 23px;
+  background: #fffefb;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+}
+.meeting-date {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  align-content: center;
+  width: 58px;
+  min-height: 67px;
+  border-radius: 11px;
+  background: #e7f2fc;
+  color: #426588;
+}
+.meeting-date span {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+.meeting-date strong {
+  color: var(--ink);
+  font: 400 29px/1.1 var(--serif);
+}
+.meeting-details {
+  min-width: 0;
+}
+.meeting-details h3 {
+  overflow-wrap: anywhere;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  margin-bottom: 5px;
+}
+.meeting-day,
+.meeting-time {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.meeting-duration {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: #f0f3f6;
+  color: var(--muted);
+  font-size: 11px;
+}
+.meetings-placeholder {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  min-height: 235px;
+  padding: 32px;
+  border: 1px dashed #cfd8e1;
+  border-radius: 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+}
+.meeting-empty-icon {
+  width: 54px;
+  height: 54px;
+  margin-bottom: 18px;
+}
+.meetings-placeholder h3 {
+  margin-bottom: 5px;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 600;
+}
+.meetings-load-error .button {
+  margin-top: 12px;
+}
+.meetings-page button:focus-visible {
+  outline: 3px solid #2d8cff;
+  outline-offset: 3px;
+}
+@media (max-width: 1000px) {
+  .meetings-layout {
+    gap: 26px;
+    grid-template-columns: minmax(290px, 320px) minmax(0, 1fr);
+  }
+  .meeting-card {
+    flex-wrap: wrap;
+    padding: 19px;
+    gap: 14px;
+  }
+  .meeting-duration {
+    margin-left: 72px;
+  }
+}
+@media (max-width: 760px) {
+  .meetings-page {
+    padding-block: 34px 50px;
+  }
+  .meetings-page > h1 {
+    margin-bottom: 26px;
+    font-size: 39px;
+  }
+  .meetings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 34px;
+  }
+  .meeting-create-panel {
+    padding: 24px;
+  }
+  .meeting-details {
+    flex: 1;
+  }
+  .meeting-card {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr);
+  }
+  .meeting-date {
+    align-self: start;
+  }
+  .meeting-duration {
+    grid-column: 2;
+    justify-self: start;
+    margin-left: 0;
+  }
+}
+
+/* Themed date and time picker */
+.date-picker-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 50px;
+  border: 1px solid #cfd8e1;
+  border-radius: 9px;
+  padding: 12px 14px;
+  background: white;
+  color: #63758a;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.date-picker-trigger.has-value {
+  color: var(--ink);
+}
+.date-picker-trigger:hover {
+  border-color: #7e9cbb;
+}
+.date-picker-trigger:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.date-picker-dialog {
+  width: min(374px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 25px;
+  border: 1px solid #e0e7ed;
+  border-radius: 20px;
+  background: #fffefb;
+  color: var(--ink);
+  box-shadow: 0 20px 80px #121c3626;
+  overflow-y: auto;
+}
+.date-picker-dialog::backdrop {
+  background: #121c3659;
+}
+.date-picker-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.date-picker-dialog h2 {
+  font: 400 26px/1.25 var(--serif);
+  letter-spacing: -0.5px;
+}
+.date-picker-dialog button {
+  font-family: inherit;
+  cursor: pointer;
+}
+.date-picker-close {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 25px;
+}
+.date-picker-close:hover {
+  background: #edf2f7;
+}
+.date-picker-month {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-block: 23px 12px;
+}
+.date-picker-month p {
+  font-size: 14px;
+  font-weight: 650;
+}
+.date-picker-month button {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--muted);
+}
+.date-picker-month button:hover {
+  background: #e7f2fc;
+}
+.date-picker-back {
+  display: flex;
+  transform: rotate(180deg);
+}
+.date-picker-week {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+}
+.date-picker-week [role="columnheader"] {
+  padding-bottom: 8px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--muted);
+}
+.date-picker-week [role="gridcell"] {
+  min-width: 0;
+}
+.date-picker-week [role="gridcell"] button {
+  width: 100%;
+  height: 36px;
+  margin-block: 1px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+}
+.date-picker-week [role="gridcell"] .date-picker-outside {
+  color: #7b8797;
+}
+.date-picker-week [role="gridcell"] button:hover {
+  background: #e7f2fc;
+}
+.date-picker-week [aria-selected="true"] button {
+  background: var(--blue-dark);
+  color: white;
+}
+.date-picker-week [aria-selected="true"] button:hover {
+  background: #0d4e94;
+}
+.date-picker-week button[aria-current="date"] {
+  border-color: #96b8d5;
+}
+.date-picker-today {
+  padding: 6px 0;
+  margin-top: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--blue-dark);
+  font-size: 12px;
+  font-weight: 650;
+}
+.date-picker-time {
+  display: flex;
+  justify-content: space-between;
+  align-items: end;
+  gap: 16px;
+  margin-top: 17px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.date-picker-clock {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+}
+.date-picker-clock label {
+  display: grid;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.date-picker-clock input {
+  width: 55px;
+  min-height: 44px;
+  padding: 8px 5px;
+  border: 1px solid #cfd8e1;
+  border-radius: 9px;
+  background: white;
+  color: var(--ink);
+  font: inherit;
+  font-size: 18px;
+  text-align: center;
+}
+.date-picker-colon {
+  padding-bottom: 8px;
+  font-size: 19px;
+  color: var(--muted);
+}
+.date-picker-period {
+  display: flex;
+  padding: 3px;
+  gap: 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f0f4f8;
+}
+.date-picker-period button {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+.date-picker-period button[aria-pressed="true"] {
+  background: white;
+  color: var(--blue-dark);
+}
+.date-picker-dialog input:focus-visible,
+.date-picker-dialog button:focus-visible {
+  outline: 3px solid #2d8cff;
+  outline-offset: 2px;
+}
+.date-picker-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 24px;
+  gap: 15px;
+}
+.date-picker-actions .button {
+  min-height: 44px;
+  padding: 9px 19px;
+  margin: 0;
+}
+.date-picker-error {
+  margin-top: 15px;
+}
+@media (max-width: 380px) {
+  .date-picker-dialog {
+    padding: 20px;
+  }
+  .date-picker-time {
+    gap: 10px;
+  }
+  .date-picker-period button {
+    padding-inline: 8px;
+  }
+}

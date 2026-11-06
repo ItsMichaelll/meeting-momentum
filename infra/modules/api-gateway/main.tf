@@ -45,7 +45,16 @@ resource "aws_api_gateway_rest_api" "this" {
           security = [{ Cognito = [] }]
           x-amazon-apigateway-integration = {
             httpMethod = "POST"
-            type       = "AWS_PROXY "
+            type       = "aws_proxy"
+            uri        = var.integration_uri
+          }
+        }
+        # this tells api gateway how to call the lambda function for post, same concept as above for get
+        post = {
+          security = [{ Cognito = [] }]
+          x-amazon-apigateway-integration = {
+            httpMethod = "POST"
+            type       = "aws_proxy"
             uri        = var.integration_uri
           }
         }
@@ -71,7 +80,7 @@ resource "aws_api_gateway_rest_api" "this" {
                 responseParameters = {
                   "method.response.header.Access-Control-Allow-Origin"  = "'*'"
                   "method.response.header.Access-Control-Allow-Headers" = "'X-Auth-Token,Content-Type'"
-                  "method.response.header.Access-Control-Allow-Methods" = "'GET,OPTIONS'"
+                  "method.response.header.Access-Control-Allow-Methods" = "'GET,POST,OPTIONS'"
                 }
               }
             }
@@ -86,12 +95,24 @@ resource "aws_api_gateway_rest_api" "this" {
     types = ["REGIONAL"]
   }
 }
-resource "aws_lambda_permission" "apigw" {
+
+resource "aws_lambda_permission" "api_gateway" {
   statement_id  = "AllowRestApiInvoke"
   action        = "lambda:InvokeFunction"
   function_name = var.lambda_function_name
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_api_gateway_rest_api.this.execution_arn}/*/GET${var.rest_api_path}"
+}
+
+# also need one for post, may need to rename api_gateway to add _get later
+resource "aws_lambda_permission" "api_gateway_post" {
+  statement_id  = "AllowRestApiPostInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = var.lambda_function_name
+  principal     = "apigateway.amazonaws.com"
+
+  # This is what allows POST /meetings
+  source_arn = "${aws_api_gateway_rest_api.this.execution_arn}/*/POST${var.rest_api_path}"
 }
 
 resource "aws_api_gateway_deployment" "this" {

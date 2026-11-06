@@ -53,3 +53,8 @@ output "lambda_function_url" {
   description = "url for lambda function route"
   value       = module.lambda.function_url
 }
+
+output "schema_initializer_name" {
+  description = "One-time schema initializer for a fresh appdb."
+  value       = module.lambda.schema_initializer_name
+}

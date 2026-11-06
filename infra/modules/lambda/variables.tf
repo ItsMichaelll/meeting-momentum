@@ -2,6 +2,11 @@ variable "runtime" {
   description = "Lambda runtime"
   type        = string
   default     = "python3.12"
+
+  validation {
+    condition     = var.runtime == "python3.12"
+    error_message = "The dependency package is built for Python 3.12. Update the build script before changing the runtime."
+  }
 }
 
 
@@ -21,15 +26,34 @@ variable "enable_function_url" {
   default     = false
 }
 
-variable "lambda_source_dir" {
-  description = "path for backend directory"
-  type        = string
-  default     = "../backend/Handler.py"
-}
 variable "vpc_id" {
   type = string
 }
 
 variable "private_subnet_ids" {
   type = list(string)
+}
+
+variable "db_host" {
+  type = string
+}
+
+variable "db_port" {
+  type = number
+}
+
+variable "db_name" {
+  type = string
+}
+
+variable "db_secret_arn" {
+  type = string
+}
+
+variable "execution_role_arn" {
+  type = string
+}
+
+variable "execution_role_name" {
+  type = string
 }

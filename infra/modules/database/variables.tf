@@ -34,14 +34,16 @@ variable "db_username" {
   sensitive   = true
 }
 
-variable "db_password" {
-  description = "The password for the database."
-  type        = string
-  sensitive   = true
-}
-
 variable "db_parameter_group_name" {
   description = "The name of the DB parameter group to associate with this instance. null uses the engine's default group."
   type        = string
   default     = null
+}
+
+variable "vpc_id" {
+  type = string
+}
+
+variable "private_subnet_ids" {
+  type = list(string)
 }

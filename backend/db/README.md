@@ -17,7 +17,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/db/schema.sql
 Run this initial schema once through a migration runner. It intentionally fails
 if tables already exist. To upgrade an existing database, write an explicit
 migration; do not drop tables or rely on `IF NOT EXISTS` to update definitions.
-The current GitHub workflow does not yet initialize the schema or sample data.
+The Setup workflow now invokes `momentum_initialize_schema` to apply this schema
+to a fresh `appdb`. It deliberately fails if tables already exist. Sample data
+is not loaded yet.
 
 ## Validate locally
 

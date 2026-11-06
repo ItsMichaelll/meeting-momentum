@@ -1,0 +1,11 @@
+output "vpc_id" {
+  value = module.vpc.vpc_id
+}
+
+output "private_subnet_ids" {
+  value = module.subnets.private_subnet_ids
+}
+
+output "secrets_endpoint_security_group_id" {
+  value = module.security.secrets_endpoint_security_group_id
+}

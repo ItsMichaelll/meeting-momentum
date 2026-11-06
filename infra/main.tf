@@ -21,11 +21,12 @@ module "transcribe" {
 }
 
 module "api_gateway" {
-  source            = "./modules/api-gateway"
-  rest_api_name     = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
-  integration_uri   = "https://${module.s3_frontend.bucket_id}.s3.${var.aws_region}.amazonaws.com/meetings/index.html"
-  user_pool_arn     = module.cognito.user_pool_arn
-  lambda_invoke_arn = module.lambda.function_arn
+  source               = "./modules/api-gateway"
+  rest_api_name        = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
+  integration_uri      = module.lambda.invoke_arn
+  user_pool_arn        = module.cognito.user_pool_arn
+  lambda_invoke_arn    = module.lambda.function_arn
+  lambda_function_name = module.lambda.function_name
 }
 
 module "cognito" {
@@ -33,22 +34,59 @@ module "cognito" {
   name   = "${var.project_name}-${var.environment}-users-${data.aws_caller_identity.current.account_id}"
 }
 
+module "lambda_execution" {
+  source = "./modules/lambda-execution"
+}
+
+module "network" {
+  source     = "./modules/network"
+  name       = "${var.project_name}-${var.environment}"
+  aws_region = var.aws_region
+
+  # During destroy, keep Lambda's ENI cleanup permissions until networking is gone.
+  depends_on = [module.lambda_execution]
+}
+
 module "lambda" {
-  source             = "./modules/lambda"
-  vpc_id             = var.vpc_id
-  private_subnet_ids = var.private_subnet_ids
+  source              = "./modules/lambda"
+  vpc_id              = module.network.vpc_id
+  private_subnet_ids  = module.network.private_subnet_ids
+  db_host             = module.database.host
+  db_port             = module.database.port
+  db_name             = module.database.name
+  db_secret_arn       = module.database.secret_arn
+  execution_role_arn  = module.lambda_execution.role_arn
+  execution_role_name = module.lambda_execution.role_name
+}
+
+resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {
+  security_group_id            = module.network.secrets_endpoint_security_group_id
+  referenced_security_group_id = module.lambda.security_group_id
+  from_port                    = 443
+  to_port                      = 443
+  ip_protocol                  = "tcp"
 }
 
 module "database" {
   source = "./modules/database"
 
-  db_identifier           = "${var.project_name}-${var.environment}-db"
+  db_identifier           = "app-db"
   db_allocated_storage    = var.db_allocated_storage
   db_name                 = var.db_name
   db_engine               = var.db_engine
   db_engine_version       = var.db_engine_version
   db_instance_class       = var.db_instance_class
   db_username             = var.db_username
-  db_password             = var.db_password
   db_parameter_group_name = var.db_parameter_group_name
+  vpc_id                  = module.network.vpc_id
+  private_subnet_ids      = module.network.private_subnet_ids
+}
+
+# Connect the two module security groups without creating a module dependency cycle.
+resource "aws_vpc_security_group_ingress_rule" "db_from_lambda" {
+  security_group_id            = module.database.security_group_id
+  referenced_security_group_id = module.lambda.security_group_id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
 }
