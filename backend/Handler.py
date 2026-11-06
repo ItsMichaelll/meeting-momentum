@@ -19,7 +19,60 @@ def _get_conn():
         )
     return _conn
 
+def response(status_code, data):
+    return {
+        "statusCode": status_code,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+        },
+        "body": json.dumps(data),
+    }
+
+def get_meetings(event):
+    claims = event.get("requestContext", {}).get("authorizer", {}).get("claims", {})
+
+    # Cognito user subject
+    user_subject = claims.get("sub")
+
+    if not user_subject:
+        return response(401, {"message": "Sign in required."})
+
+    with _get_conn() as connection:
+        with connection.cursor() as cur:
+            cur.execute("""
+                SELECT m.id, m.title, m.starts_at, m.ends_at
+                FROM meetings m
+                JOIN users u ON u.cognito_sub = %s
+                WHERE m.owner_id = u.id
+                   OR EXISTS (
+                       SELECT 1
+                       FROM meeting_participants p
+                       WHERE p.meeting_id = m.id
+                         AND p.user_id = u.id
+                   )
+                ORDER BY m.starts_at DESC
+            """, (user_subject,))
+
+            meetings = [
+                {
+                    "id": str(row[0]),
+                    "title": row[1],
+                    "startsAt": row[2].isoformat(),
+                    "endsAt": row[3].isoformat() if row[3] else None,
+                }
+                for row in cur.fetchall()
+            ]
+
+    return response(200, {"meetings": meetings})
+
+
+
 def lambda_handler(event, context):
-    with _get_conn().cursor() as cur:
-        cur.execute("SELECT now()")
-        return {"time": str(cur.fetchone()[0])}
+    if event["httpMethod"] == "POST":
+        return create_meeting(event)
+
+    if event.get("httpMethod") == "GET":
+        return get_meetings(event)
+
+    return response(405, {"message": "Method not allowed"})
