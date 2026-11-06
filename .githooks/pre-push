@@ -1,0 +1,3 @@
+#!/bin/sh
+# Check the full frontend; this hook never changes commits or pushes itself.
+exec python3 .github/scripts/hook_runner.py pre-push

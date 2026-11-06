@@ -15,20 +15,30 @@ def main():
     with tempfile.TemporaryDirectory() as staging:
         subprocess.run(
             [
-                sys.executable, "-m", "pip", "install",
-                "--platform", "manylinux2014_x86_64",
-                "--implementation", "cp",
-                "--python-version", "3.12",
-                "--abi", "cp312",
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--platform",
+                "manylinux2014_x86_64",
+                "--implementation",
+                "cp",
+                "--python-version",
+                "3.12",
+                "--abi",
+                "cp312",
                 "--only-binary=:all:",
                 "--no-compile",
-                "--target", staging,
-                "--requirement", str(backend / "requirements.txt"),
+                "--target",
+                staging,
+                "--requirement",
+                str(backend / "requirements.txt"),
             ],
             check=True,
         )
         shutil.copy2(backend / "Handler.py", Path(staging) / "Handler.py")
         shutil.copy2(backend / "InitSchema.py", Path(staging) / "InitSchema.py")
+        shutil.copy2(backend / "VerifySeed.py", Path(staging) / "VerifySeed.py")
         shutil.copy2(backend / "db" / "schema.sql", Path(staging) / "schema.sql")
         shutil.copy2(backend / "db" / "seed.sql", Path(staging) / "seed.sql")
 

@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "lint": "eslint",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write app next.config.ts",
+    "format:check": "prettier --check app next.config.ts"
   },
   "dependencies": {
     "aws-amplify": "^6.22.2",
