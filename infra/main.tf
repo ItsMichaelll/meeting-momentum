@@ -25,7 +25,7 @@ module "api_gateway" {
   rest_api_name     = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
   integration_uri   = "https://${module.s3_frontend.bucket_id}.s3.${var.aws_region}.amazonaws.com/meetings/index.html"
   user_pool_arn     = module.cognito.user_pool_arn
-  lambda_invoke_arn = module.lambda.lambda_invoke_arn
+  lambda_invoke_arn = module.lambda.function_arn
 }
 
 module "cognito" {
