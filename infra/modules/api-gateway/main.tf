@@ -45,7 +45,7 @@ resource "aws_api_gateway_rest_api" "this" {
           security = [{ Cognito = [] }]
           x-amazon-apigateway-integration = {
             httpMethod = "POST"
-            type       = "AWS_PROXY "
+            type       = "AWS_PROXY"
             uri        = var.integration_uri
           }
         }

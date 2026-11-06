@@ -18,3 +18,7 @@ output "function_arn" {
 output "function_url" {
   value = var.enable_function_url ? aws_lambda_function_url.this[0].function_url : null
 }
+
+output "invoke_arn" {
+  value = aws_lambda_function.this.invoke_arn
+}
