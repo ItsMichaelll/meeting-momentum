@@ -30,6 +30,7 @@ resource "aws_db_instance" "application" {
   vpc_security_group_ids      = [aws_security_group.db.id]
   publicly_accessible         = false
   manage_master_user_password = true
+  apply_immediately           = true
 
   # Teardown must not leave a snapshot behind.
   skip_final_snapshot = true

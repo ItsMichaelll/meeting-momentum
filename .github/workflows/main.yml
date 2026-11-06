@@ -18,6 +18,11 @@ on:
         required: true
         type: environment
 
+      database_security_group_recovery:
+        description: 'Update only RDS before cleaning up the old security group (apply only)'
+        type: boolean
+        default: false
+
 jobs:
 
   terraform:
@@ -104,16 +109,38 @@ jobs:
 
       # Show the execution plan when applying
       - name: Terraform Plan
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        if: ${{ github.event.inputs.action == 'Terraform_apply' && !inputs.database_security_group_recovery }}
         run: terraform plan
 
       # Apply changes to AWS when applying
       - name: Terraform Apply
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        if: ${{ github.event.inputs.action == 'Terraform_apply' && !inputs.database_security_group_recovery }}
         run: terraform apply -auto-approve
 
+      # Update the RDS attachment before a full apply deletes the old group.
+      - name: Plan database security group recovery
+        if: ${{ github.event.inputs.action == 'Terraform_apply' && inputs.database_security_group_recovery }}
+        run: |
+          terraform plan -target=module.database.aws_db_instance.application -out=database-recovery.tfplan
+          terraform show -json database-recovery.tfplan > database-recovery.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          plan = json.loads(Path("database-recovery.json").read_text())
+          for resource in plan.get("resource_changes", []):
+              if "delete" in resource["change"]["actions"]:
+                  raise SystemExit("Recovery stopped: plan deletes or replaces " + resource["address"])
+          PY
+
+      - name: Apply database security group recovery
+        if: ${{ github.event.inputs.action == 'Terraform_apply' && inputs.database_security_group_recovery }}
+        run: |
+          terraform apply -auto-approve database-recovery.tfplan
+          echo "Database recovery complete. Run a normal apply next to clean up the old security group."
+
       - name: Initialize database schema
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        if: ${{ github.event.inputs.action == 'Terraform_apply' && !inputs.database_security_group_recovery }}
         run: |
           aws lambda invoke \
             --function-name "$(terraform output -raw schema_initializer_name)" \
@@ -134,7 +161,7 @@ jobs:
 
       # Upload the built site into the bucket Terraform created
       - name: Deploy frontend
-        if: ${{ github.event.inputs.action == 'Terraform_apply' }}
+        if: ${{ github.event.inputs.action == 'Terraform_apply' && !inputs.database_security_group_recovery }}
         run: |
           printf '{"userPoolId":"%s","userPoolClientId":"%s","apiUrl":"%s"}\n' "$(terraform output -raw user_pool_id)" "$(terraform output -raw user_pool_client_id)" "$(terraform output -raw api_invoke_url)" > ../frontend/out/auth-config.json
           aws s3 sync ../frontend/out "s3://$(terraform output -raw frontend_bucket)" --delete
