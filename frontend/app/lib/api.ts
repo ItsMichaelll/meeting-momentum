@@ -6,6 +6,10 @@ import { configureAuth } from "./auth";
 async function getMeetingsApiConfig(signal?: AbortSignal) {
   await configureAuth();
   const session = await fetchAuthSession();
+
+  // If request was canceled while fetching auth session, stop
+  signal?.throwIfAborted();
+
   const token = session.tokens?.idToken?.toString();
   if (!token)
     throw new Error("Your session has expired. Please sign in again.");
