@@ -121,6 +121,7 @@ export function MeetingsContent() {
           <label htmlFor="title">End Time</label>
           <input id="meeting-end" type="datetime-local" value={endsAt} onChange={(event) => setEndsAt(event.target.value)} required/>
         </div>
+        
         {/* Display form error after invalid submit */}
         {formError && <p role="alert">{formError}</p>}
 
