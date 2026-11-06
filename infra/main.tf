@@ -34,20 +34,29 @@ module "cognito" {
   name   = "${var.project_name}-${var.environment}-users-${data.aws_caller_identity.current.account_id}"
 }
 
+module "lambda_execution" {
+  source = "./modules/lambda-execution"
+}
+
 module "network" {
   source     = "./modules/network"
   name       = "${var.project_name}-${var.environment}"
   aws_region = var.aws_region
+
+  # During destroy, keep Lambda's ENI cleanup permissions until networking is gone.
+  depends_on = [module.lambda_execution]
 }
 
 module "lambda" {
-  source             = "./modules/lambda"
-  vpc_id             = module.network.vpc_id
-  private_subnet_ids = module.network.private_subnet_ids
-  db_host            = module.database.host
-  db_port            = module.database.port
-  db_name            = module.database.name
-  db_secret_arn      = module.database.secret_arn
+  source              = "./modules/lambda"
+  vpc_id              = module.network.vpc_id
+  private_subnet_ids  = module.network.private_subnet_ids
+  db_host             = module.database.host
+  db_port             = module.database.port
+  db_name             = module.database.name
+  db_secret_arn       = module.database.secret_arn
+  execution_role_arn  = module.lambda_execution.role_arn
+  execution_role_name = module.lambda_execution.role_name
 }
 
 resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {

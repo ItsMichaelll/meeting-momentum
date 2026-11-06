@@ -16,27 +16,6 @@ resource "aws_security_group" "lambda" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 }
-data "aws_iam_policy_document" "assume_role" {
-  statement {
-    effect = "Allow"
-
-    principals {
-      type        = "Service"
-      identifiers = ["lambda.amazonaws.com"]
-    }
-
-    actions = ["sts:AssumeRole"]
-  }
-}
-resource "aws_iam_role" "momentum" {
-  name               = "lambda_execution_role"
-  assume_role_policy = data.aws_iam_policy_document.assume_role.json
-
-}
-resource "aws_iam_role_policy_attachment" "vpc_access" {
-  role       = aws_iam_role.momentum.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
-}
 data "aws_iam_policy_document" "read_secret" {
   statement {
     actions   = ["secretsmanager:GetSecretValue"]
@@ -46,7 +25,7 @@ data "aws_iam_policy_document" "read_secret" {
 
 resource "aws_iam_role_policy" "read_secret" {
   name   = "read-db-secret"
-  role   = aws_iam_role.momentum.id
+  role   = var.execution_role_name
   policy = data.aws_iam_policy_document.read_secret.json
 }
 
@@ -61,7 +40,7 @@ resource "aws_lambda_function" "this" {
   filename         = data.archive_file.lambda_zip.output_path
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
   function_name    = "momentum_lambda_function"
-  role             = aws_iam_role.momentum.arn
+  role             = var.execution_role_arn
   handler          = "Handler.lambda_handler"
   runtime          = var.runtime
   architectures    = ["x86_64"]
@@ -82,7 +61,7 @@ resource "aws_lambda_function" "this" {
     }
   }
 
-  depends_on = [aws_iam_role_policy_attachment.vpc_access]
+  depends_on = [aws_iam_role_policy.read_secret]
 }
 resource "aws_lambda_function_url" "this" {
   count              = var.enable_function_url ? 1 : 0
@@ -95,7 +74,7 @@ resource "aws_lambda_function" "initialize_schema" {
   filename         = data.archive_file.lambda_zip.output_path
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
   function_name    = "momentum_initialize_schema"
-  role             = aws_iam_role.momentum.arn
+  role             = var.execution_role_arn
   handler          = "InitSchema.lambda_handler"
   runtime          = var.runtime
   architectures    = ["x86_64"]
@@ -117,7 +96,6 @@ resource "aws_lambda_function" "initialize_schema" {
   }
 
   depends_on = [
-    aws_iam_role_policy_attachment.vpc_access,
     aws_iam_role_policy.read_secret,
   ]
 }

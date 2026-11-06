@@ -49,3 +49,11 @@ variable "db_name" {
 variable "db_secret_arn" {
   type = string
 }
+
+variable "execution_role_arn" {
+  type = string
+}
+
+variable "execution_role_name" {
+  type = string
+}

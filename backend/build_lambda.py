@@ -30,6 +30,7 @@ def main():
         shutil.copy2(backend / "Handler.py", Path(staging) / "Handler.py")
         shutil.copy2(backend / "InitSchema.py", Path(staging) / "InitSchema.py")
         shutil.copy2(backend / "db" / "schema.sql", Path(staging) / "schema.sql")
+        shutil.copy2(backend / "db" / "seed.sql", Path(staging) / "seed.sql")
 
         # Only this generated directory is replaced; source files are untouched.
         if package.exists():
