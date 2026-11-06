@@ -3,13 +3,17 @@
 import { fetchAuthSession } from "aws-amplify/auth";
 import { configureAuth } from "./auth";
 
-export async function fetchMeetings(signal?: AbortSignal) {
+async function getMeetingsApiConfig(signal?: AbortSignal) {
   await configureAuth();
   const session = await fetchAuthSession();
   const token = session.tokens?.idToken?.toString();
   if (!token)
     throw new Error("Your session has expired. Please sign in again.");
+
+  // Get api address
   let apiUrl = process.env.NEXT_PUBLIC_MEETINGS_API_URL;
+
+  // If apiUrl not found, look in /auth-config.json
   if (!apiUrl) {
     const response = await fetch("/auth-config.json", {
       cache: "no-store",
@@ -21,6 +25,11 @@ export async function fetchMeetings(signal?: AbortSignal) {
     apiUrl = config.apiUrl;
   }
   if (!apiUrl) throw new Error("The meetings service is not configured yet.");
+  return { apiUrl, token };
+}
+
+export async function fetchMeetings(signal?: AbortSignal) {
+  const { apiUrl, token } = await getMeetingsApiConfig(signal);
   const response = await fetch(apiUrl, {
     headers: { "X-Auth-Token": token },
     signal,
@@ -31,5 +40,35 @@ export async function fetchMeetings(signal?: AbortSignal) {
     );
   if (!response.ok)
     throw new Error("We couldn't load meetings. Please try again.");
-  return response;
+  
+  // return parsed meeting data
+  return response.json();
+}
+
+// function to createMeetings by sending to API Gateway
+export async function createMeeting({ title, startsAt, endsAt }: {
+  title: string;
+  startsAt: string;
+  endsAt: string | null;
+}) 
+{
+  const { apiUrl, token } = await getMeetingsApiConfig();
+  const response = await fetch(apiUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Auth-Token": token,
+    },
+    body: JSON.stringify({
+      title,
+      startsAt,
+      endsAt,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error("Could not create meeting.");
+  }
+
+  return response.json();
 }
