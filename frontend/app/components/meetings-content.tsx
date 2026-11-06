@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState, type SubmitEvent } from "react";
+import { useEffect, useRef, useState, type SubmitEvent } from "react";
 import { fetchMeetings, createMeeting } from "../lib/api";
+import { Icon } from "./icons";
+import { DateTimePicker } from "./date-time-picker";
 
-// The expected data to come from the database
 type Meeting = {
   id: string;
   title: string;
@@ -11,42 +12,85 @@ type Meeting = {
   endsAt: string | null;
 };
 
-// Meeting card component to display meeting details from props passed down
-function MeetingCard({meeting}: {meeting: Meeting}) {
+function MeetingCard({ meeting }: { meeting: Meeting }) {
+  const start = new Date(meeting.startsAt);
+  const end = meeting.endsAt ? new Date(meeting.endsAt) : null;
+  const minutes = end
+    ? Math.round((end.getTime() - start.getTime()) / 60000)
+    : null;
+  const duration =
+    minutes === null
+      ? null
+      : minutes < 60
+        ? `${minutes} min`
+        : `${Math.floor(minutes / 60)} hr${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
+  const timeOptions = { hour: "numeric", minute: "2-digit" } as const;
+
   return (
-    <article className="meeting-card">
-      <h2>{meeting.title}</h2>
-      <p>{new Date(meeting.startsAt).toLocaleString()}</p>
-      {meeting.endsAt !== null && (
-        <p>Expected Duration: {" "} {(new Date(meeting.endsAt).getTime() - new Date(meeting.startsAt).getTime()) / 3600000}{" "}hours</p>
-      )}
-    </article>
+    <li>
+      <article className="meeting-card">
+        <div className="meeting-date" aria-hidden="true">
+          <span>{start.toLocaleDateString(undefined, { month: "short" })}</span>
+          <strong>{start.getDate()}</strong>
+        </div>
+        <div className="meeting-details">
+          <h3>{meeting.title}</h3>
+          <p className="meeting-day">
+            <time dateTime={meeting.startsAt}>
+              {start.toLocaleDateString(undefined, {
+                weekday: "long",
+                month: "long",
+                day: "numeric",
+                year: "numeric",
+              })}
+            </time>
+          </p>
+          <p className="meeting-time">
+            {start.toLocaleTimeString(undefined, timeOptions)}
+            {end && (
+              <>
+                {" "}
+                – {end.toLocaleTimeString(undefined, timeOptions)}
+                {end.toDateString() !== start.toDateString() && (
+                  <>
+                    {" "}
+                    (
+                    {end.toLocaleDateString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                      year: "numeric",
+                    })}
+                    )
+                  </>
+                )}
+              </>
+            )}
+          </p>
+        </div>
+        {duration && <span className="meeting-duration">{duration}</span>}
+      </article>
+    </li>
   );
-  // {" "} is a space
 }
 
 export function MeetingsContent() {
-  // set setError and setMeetings to be used in useEffect
   const [error, setError] = useState("");
   const [meetings, setMeetings] = useState<Meeting[]>([]);
-
   const [loading, setLoading] = useState(true);
-
-  // create meeting fields
+  const [reload, setReload] = useState(0);
   const [title, setTitle] = useState("");
   const [startsAt, setStartsAt] = useState("");
   const [endsAt, setEndsAt] = useState("");
   const [formError, setFormError] = useState("");
-  
+  const [notice, setNotice] = useState("");
+  const [pending, setPending] = useState(false);
+  const busy = useRef(false);
+
   useEffect(() => {
     const controller = new AbortController();
-
     void fetchMeetings(controller.signal)
       .then((data) => {
-        if (!controller.signal.aborted){
-          // Populate interface with meeting data
-          setMeetings(data.meetings);
-        }
+        if (!controller.signal.aborted) setMeetings(data.meetings);
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted)
@@ -57,90 +101,177 @@ export function MeetingsContent() {
           );
       })
       .finally(() => {
-        // No longer loading by the end of fetchMeetings
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
+        if (!controller.signal.aborted) setLoading(false);
       });
-
     return () => controller.abort();
-  }, []);
-  
-  // FormEvent tells function it is from a form element
+  }, [reload]);
+
   async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy.current) return;
     setFormError("");
-
-
-    if(!title.trim()){
-      setFormError("Enter meeting title");
+    setNotice("");
+    if (!title.trim()) {
+      setFormError("Enter a meeting title.");
       return;
     }
-
-    // Validating start and end dates
-    if (!startsAt || (endsAt && new Date(endsAt) <= new Date(startsAt))) {
-      setFormError("Enter valid start and end times");
+    const start = new Date(startsAt);
+    const end = endsAt ? new Date(endsAt) : null;
+    if (!startsAt || Number.isNaN(start.getTime())) {
+      setFormError("Choose a valid start date and time.");
       return;
     }
-
+    if (end && (Number.isNaN(end.getTime()) || end <= start)) {
+      setFormError("The end time must be after the start time.");
+      return;
+    }
+    busy.current = true;
+    setPending(true);
     try {
       const data = await createMeeting({
         title: title.trim(),
-        startsAt: new Date(startsAt).toISOString(),
-        endsAt: endsAt ? new Date(endsAt).toISOString() : null,
+        startsAt: start.toISOString(),
+        endsAt: end?.toISOString() ?? null,
       });
-
-      setMeetings((previous) => [...previous, data.meeting]);
-
+      setMeetings((previous) =>
+        [...previous, data.meeting].sort(
+          (a, b) =>
+            new Date(b.startsAt).getTime() - new Date(a.startsAt).getTime(),
+        ),
+      );
       setTitle("");
       setStartsAt("");
       setEndsAt("");
-    } catch (error) {
-      setFormError(error instanceof Error ? error.message : "Could not create meeting.",);
+      setNotice("Meeting created.");
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : "We couldn't create the meeting. Please try again.",
+      );
+    } finally {
+      busy.current = false;
+      setPending(false);
     }
-    console.log("New meeting:", title);
   }
 
   return (
-    <main id="main-content" className="page-width empty-page">
+    <main id="main-content" className="page-width meetings-page">
       <h1>Meetings</h1>
+      <div className="meetings-layout">
+        <section
+          className="meeting-create-panel"
+          aria-labelledby="create-meeting-title"
+        >
+          <div className="meeting-panel-icon">
+            <Icon name="calendar" size={22} />
+          </div>
+          <h2 id="create-meeting-title">New meeting</h2>
+          <form
+            className="auth-form meeting-form"
+            onSubmit={handleSubmit}
+            aria-busy={pending}
+          >
+            <fieldset disabled={pending}>
+              <div className="auth-field">
+                <label htmlFor="meeting-title">Meeting title</label>
+                <input
+                  id="meeting-title"
+                  value={title}
+                  onChange={(event) => setTitle(event.target.value)}
+                  placeholder="e.g. Weekly check-in"
+                  required
+                />
+              </div>
+              <DateTimePicker
+                id="meeting-start"
+                label="Starts"
+                value={startsAt}
+                onChange={setStartsAt}
+              />
+              <DateTimePicker
+                id="meeting-end"
+                label="Ends"
+                value={endsAt}
+                onChange={setEndsAt}
+                optional
+              />
+            </fieldset>
+            <p id="meeting-time-hint" className="auth-hint">
+              Times are in your local timezone.
+            </p>
+            {formError && (
+              <p className="auth-alert" role="alert">
+                {formError}
+              </p>
+            )}
+            <p className="meeting-create-notice" role="status">
+              {notice}
+            </p>
+            <button
+              className="button button-primary auth-submit"
+              type="submit"
+              disabled={pending}
+            >
+              {pending ? "Creating meeting…" : "Create meeting"}
+              <Icon name="arrow" size={18} />
+            </button>
+          </form>
+        </section>
 
-      <h2>Create Meeting</h2>
-      <form onSubmit={handleSubmit}>
-        <div style={{display: "flex", flexDirection:"column", width: "25%"}}>
-          <label htmlFor="title">Meeting title</label>
-          <input id="title" value={title} onChange={(event) => setTitle(event.target.value)} required/>
-
-          <label htmlFor="title">Start Time</label>
-          <input id="meeting-start" type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} required/>
-
-          <label htmlFor="meeting-end">End Time (optional)</label>
-          <input id="meeting-end" type="datetime-local" value={endsAt} onChange={(event) => setEndsAt(event.target.value)}/>
-        </div>
-        
-        {/* Display form error after invalid submit */}
-        {formError && <p role="alert">{formError}</p>}
-
-        <button type="submit">Create meeting</button>
-      </form>
-
-      {loading && <p>Loading meetings…</p>}
-
-      {error && (<p className="auth-alert" role="alert">{error}</p>)}
-
-      {/* Add back !error to condition after backend done, bypasses sign in */}
-      {!loading && (
-      meetings.length === 0 ? (
-        <p>No meetings yet.</p>
-      ) : (
-        <div className="meeting-list">
-          {meetings.map((meeting) => (
-            <MeetingCard key={meeting.id} meeting={meeting} />
-          ))}
-        </div>
-      )
-    )}
-
+        <section
+          className="meetings-results"
+          aria-labelledby="meeting-list-title"
+          aria-busy={loading}
+        >
+          <div className="meetings-list-heading">
+            <h2 id="meeting-list-title">All meetings</h2>
+            {!loading && !error && (
+              <span className="meeting-count">{meetings.length}</span>
+            )}
+          </div>
+          {loading && (
+            <div className="meetings-placeholder" role="status">
+              Loading meetings…
+            </div>
+          )}
+          {!loading && error && (
+            <div className="meetings-load-error">
+              <p className="auth-alert" role="alert">
+                {error}
+              </p>
+              <button
+                className="button button-quiet"
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  setError("");
+                  setReload((value) => value + 1);
+                }}
+              >
+                Try again <Icon name="arrow" size={16} />
+              </button>
+            </div>
+          )}
+          {!loading &&
+            !error &&
+            (meetings.length === 0 ? (
+              <div className="meetings-placeholder">
+                <span className="meeting-empty-icon">
+                  <Icon name="calendar" size={28} />
+                </span>
+                <h3>No meetings yet</h3>
+                <p>Create a meeting to get started.</p>
+              </div>
+            ) : (
+              <ul className="meeting-list">
+                {meetings.map((meeting) => (
+                  <MeetingCard key={meeting.id} meeting={meeting} />
+                ))}
+              </ul>
+            ))}
+        </section>
+      </div>
     </main>
   );
 }

@@ -112,7 +112,7 @@ resource "aws_lambda_permission" "api_gateway_post" {
   principal     = "apigateway.amazonaws.com"
 
   # This is what allows POST /meetings
-  source_arn    = "${aws_api_gateway_rest_api.this.execution_arn}/*/POST${var.rest_api_path}"
+  source_arn = "${aws_api_gateway_rest_api.this.execution_arn}/*/POST${var.rest_api_path}"
 }
 
 resource "aws_api_gateway_deployment" "this" {
