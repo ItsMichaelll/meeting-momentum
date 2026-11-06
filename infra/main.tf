@@ -34,5 +34,4 @@ module "cognito" {
 
 module "lambda" {
   source = "./modules/lambda"
-  name   = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
 }
