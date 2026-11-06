@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { fetchMeetings } from "../lib/api";
+import { useEffect, useState, type SubmitEvent } from "react";
+import { fetchMeetings, createMeeting } from "../lib/api";
 
 // The expected data to come from the database
 type Meeting = {
@@ -36,6 +36,12 @@ export function MeetingsContent() {
   ]);
 
   const [loading, setLoading] = useState(true);
+
+  // create meeting fields
+  const [title, setTitle] = useState("");
+  const [startsAt, setStartsAt] = useState("");
+  const [endsAt, setEndsAt] = useState("");
+  const [formError, setFormError] = useState("");
   
   useEffect(() => {
     const controller = new AbortController();
@@ -64,15 +70,68 @@ export function MeetingsContent() {
 
     return () => controller.abort();
   }, []);
+  
+  // FormEvent tells function it is from a form element
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setFormError("");
+
+
+    if(!title.trim()){
+      setFormError("Enter meeting title")
+    }
+
+    // Validating start and end dates
+    if (!startsAt || (endsAt && new Date(endsAt) <= new Date(startsAt))) {
+      setFormError("Enter valid start and end times");
+      return;
+    }
+
+    try {
+      const data = await createMeeting({
+        title: title.trim(),
+        startsAt: new Date(startsAt).toISOString(),
+        endsAt: endsAt ? new Date(endsAt).toISOString() : null,
+      });
+
+      setMeetings((previous) => [...previous, data.meeting]);
+
+      setTitle("");
+      setStartsAt("");
+      setEndsAt("");
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "Could not create meeting.",);
+    }
+    console.log("New meeting:", title);
+  }
+
   return (
     <main id="main-content" className="page-width empty-page">
       <h1>Meetings</h1>
+
+      <h2>Create Meeting</h2>
+      <form onSubmit={handleSubmit}>
+        <div style={{display: "flex", flexDirection:"column", width: "25%"}}>
+          <label htmlFor="title">Meeting title</label>
+          <input id="title" value={title} onChange={(event) => setTitle(event.target.value)} required/>
+
+          <label htmlFor="title">Start Time</label>
+          <input id="meeting-start" type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} required/>
+
+          <label htmlFor="title">End Time</label>
+          <input id="meeting-end" type="datetime-local" value={endsAt} onChange={(event) => setEndsAt(event.target.value)} required/>
+        </div>
+        {/* Display form error after invalid submit */}
+        {formError && <p role="alert">{formError}</p>}
+
+        <button type="submit">Create meeting</button>
+      </form>
 
       {loading && <p>Loading meetings…</p>}
 
       {error && (<p className="auth-alert" role="alert">{error}</p>)}
 
-      {/* Add back !error to condition after backend done */}
+      {/* Add back !error to condition after backend done, bypasses sign in */}
       {!loading && (
       meetings.length === 0 ? (
         <p>No meetings yet.</p>
