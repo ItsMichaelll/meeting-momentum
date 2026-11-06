@@ -35,3 +35,17 @@ module "cognito" {
 module "lambda" {
   source = "./modules/lambda"
 }
+  
+module "database" {
+  source = "./modules/database"
+
+  db_identifier           = "${var.project_name}-${var.environment}-db"
+  db_allocated_storage    = var.db_allocated_storage
+  db_name                 = var.db_name
+  db_engine               = var.db_engine
+  db_engine_version       = var.db_engine_version
+  db_instance_class       = var.db_instance_class
+  db_username             = var.db_username
+  db_password             = var.db_password
+  db_parameter_group_name = var.db_parameter_group_name
+}
