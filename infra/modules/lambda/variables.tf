@@ -24,3 +24,9 @@ variable "enable_function_url" {
   type        = bool
   default     = false
 }
+
+variable "lambda_source_dir"{
+    description = "path for backend directory"
+    type        = string
+    default     = "meeting-momentum/backend/Handler.py"
+}
