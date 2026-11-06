@@ -8,7 +8,7 @@ type Meeting = {
   id: string;
   title: string;
   startsAt: string;
-  endsAt: string;
+  endsAt: string | null;
 };
 
 // Meeting card component to display meeting details from props passed down
@@ -17,7 +17,9 @@ function MeetingCard({meeting}: {meeting: Meeting}) {
     <article className="meeting-card">
       <h2>{meeting.title}</h2>
       <p>{new Date(meeting.startsAt).toLocaleString()}</p>
-      <p>Expected Duration: {" "} {(new Date(meeting.endsAt).getTime() - new Date(meeting.startsAt).getTime()) / 3600000}{" "}hours</p>
+      {meeting.endsAt !== null && (
+        <p>Expected Duration: {" "} {(new Date(meeting.endsAt).getTime() - new Date(meeting.startsAt).getTime()) / 3600000}{" "}hours</p>
+      )}
     </article>
   );
   // {" "} is a space
@@ -26,14 +28,7 @@ function MeetingCard({meeting}: {meeting: Meeting}) {
 export function MeetingsContent() {
   // set setError and setMeetings to be used in useEffect
   const [error, setError] = useState("");
-  const [meetings, setMeetings] = useState<Meeting[]>([
-    {
-      id: "1",
-      title: "Sprint planning",
-      startsAt: "2026-11-12T15:00:00Z",
-      endsAt: "2026-11-12T18:00:00Z"
-    }
-  ]);
+  const [meetings, setMeetings] = useState<Meeting[]>([]);
 
   const [loading, setLoading] = useState(true);
 
@@ -78,7 +73,8 @@ export function MeetingsContent() {
 
 
     if(!title.trim()){
-      setFormError("Enter meeting title")
+      setFormError("Enter meeting title");
+      return;
     }
 
     // Validating start and end dates
@@ -118,8 +114,8 @@ export function MeetingsContent() {
           <label htmlFor="title">Start Time</label>
           <input id="meeting-start" type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} required/>
 
-          <label htmlFor="title">End Time</label>
-          <input id="meeting-end" type="datetime-local" value={endsAt} onChange={(event) => setEndsAt(event.target.value)} required/>
+          <label htmlFor="meeting-end">End Time (optional)</label>
+          <input id="meeting-end" type="datetime-local" value={endsAt} onChange={(event) => setEndsAt(event.target.value)}/>
         </div>
         
         {/* Display form error after invalid submit */}
