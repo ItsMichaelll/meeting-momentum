@@ -34,7 +34,7 @@ resource "aws_cloudwatch_log_group" "log" {
 data "archive_file" "lambda_zip"{
 
     type        = "zip"
-    source_dir  = "${path.module}/backend/Handler.py"
+    source_dir  = "/backend/Handler.py"
     output_path = "${path.module}/backend/function.zip"
 }
 resource "aws_lambda_function" "this"{
