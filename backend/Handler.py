@@ -41,19 +41,12 @@ def get_meetings(event):
 
     with _get_conn() as connection:
         with connection.cursor() as cur:
+            # Temporary showcase query: all signed-in users can see all meetings.
             cur.execute("""
-                SELECT m.id, m.title, m.starts_at, m.ends_at
-                FROM meetings m
-                JOIN users u ON u.cognito_sub = %s
-                WHERE m.owner_id = u.id
-                   OR EXISTS (
-                       SELECT 1
-                       FROM meeting_participants p
-                       WHERE p.meeting_id = m.id
-                         AND p.user_id = u.id
-                   )
-                ORDER BY m.starts_at DESC
-            """, (user_subject,))
+                SELECT id, title, starts_at, ends_at
+                FROM meetings
+                ORDER BY starts_at DESC
+            """)
 
             meetings = [
                 {
