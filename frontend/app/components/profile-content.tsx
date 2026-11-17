@@ -3,6 +3,7 @@
 import { useCallback, useRef, useState, type SubmitEvent } from "react";
 import { fetchProfile, updateProfile, type Profile } from "../lib/api";
 import { AuthGate } from "./auth-gate";
+import { SuccessNotice } from "./success-notice";
 
 export function ProfileContent() {
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -50,7 +51,7 @@ function ProfileForm({ initialProfile }: { initialProfile: Profile }) {
       });
       setEmail(updated.notificationEmail ?? "");
       setEnabled(updated.notificationsEnabled);
-      setNotice("Preferences saved.");
+      setNotice("Preferences saved");
     } catch (err) {
       setError(
         err instanceof Error
@@ -124,9 +125,7 @@ function ProfileForm({ initialProfile }: { initialProfile: Profile }) {
               </p>
             )}
             {notice && (
-              <p className="profile-notice" role="status">
-                {notice}
-              </p>
+              <SuccessNotice title={notice} onDismiss={() => setNotice("")} />
             )}
             <button
               className="button button-primary"

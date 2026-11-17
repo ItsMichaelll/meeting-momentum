@@ -14,6 +14,7 @@ import { Icon } from "./icons";
 import { AuthGate } from "./auth-gate";
 import { MeetingForm } from "./meeting-form";
 import { MeetingDialog } from "./meeting-dialog";
+import { SuccessNotice } from "./success-notice";
 
 export function meetingUrl(id: string) {
   return `/meetings/details/?id=${encodeURIComponent(id)}`;
@@ -119,12 +120,13 @@ export function MeetingsContent() {
           </button>
         </div>
         {created && (
-          <p className="meeting-saved-notice" role="status">
-            Meeting created.{" "}
-            <Link href={meetingUrl(created.id)}>
-              Open meeting <span aria-hidden="true">→</span>
-            </Link>
-          </p>
+          <SuccessNotice
+            className="meeting-confirmation"
+            title="Meeting created"
+            description={created.title}
+            action={{ href: meetingUrl(created.id), label: "View meeting" }}
+            onDismiss={() => setCreated(null)}
+          />
         )}
         <section
           aria-labelledby="meeting-list-title"
