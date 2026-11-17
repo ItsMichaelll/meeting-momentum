@@ -1,0 +1,381 @@
+"use client";
+
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { useCallback, useRef, useState } from "react";
+import {
+  fetchMeeting,
+  fetchUsers,
+  updateMeeting,
+  type MeetingDetails,
+  type MeetingInput,
+  type User,
+} from "../lib/api";
+import { AuthGate } from "./auth-gate";
+import { Icon } from "./icons";
+import { MeetingDialog } from "./meeting-dialog";
+import { MeetingForm } from "./meeting-form";
+
+const dateTime = (value: string) =>
+  new Date(value).toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+const statusLabel = (status: string) =>
+  status === "in_progress"
+    ? "In progress"
+    : status.charAt(0).toUpperCase() + status.slice(1);
+
+export function MeetingDetailsContent() {
+  const id = useSearchParams().get("id") ?? "";
+  const [meeting, setMeeting] = useState<MeetingDetails | null>(null);
+  const [users, setUsers] = useState<User[]>([]);
+  const prepare = useCallback(
+    async (signal: AbortSignal) => {
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          id,
+        )
+      )
+        throw new Error(
+          "Choose a meeting from the Meetings page to view its details.",
+        );
+      const [data, directory] = await Promise.all([
+        fetchMeeting(id, signal),
+        fetchUsers(signal),
+      ]);
+      if (!signal.aborted) {
+        setMeeting(data.meeting);
+        setUsers(directory.users);
+      }
+    },
+    [id],
+  );
+  return (
+    <AuthGate
+      key={id}
+      prepare={prepare}
+      errorLink={{ href: "/meetings/", label: "Back to meetings" }}
+    >
+      {meeting && (
+        <MeetingDetailView
+          key={meeting.id}
+          meeting={meeting}
+          users={users}
+          onChange={setMeeting}
+        />
+      )}
+    </AuthGate>
+  );
+}
+
+function MeetingDetailView({
+  meeting,
+  users,
+  onChange,
+}: {
+  meeting: MeetingDetails;
+  users: User[];
+  onChange: (meeting: MeetingDetails) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState("");
+  async function saveDetails(input: MeetingInput) {
+    const data = await updateMeeting(meeting.id, input);
+    onChange(data.meeting);
+    setEditing(false);
+    setNotice("Meeting updated.");
+  }
+  return (
+    <main id="main-content" className="page-width meeting-detail-page">
+      <Link className="meeting-back" href="/meetings/">
+        <span aria-hidden="true">←</span> Meetings
+      </Link>
+      <header className="meeting-detail-heading">
+        <div>
+          <span className={`meeting-status status-${meeting.status}`}>
+            {statusLabel(meeting.status)}
+          </span>
+          <h1>{meeting.title}</h1>
+          {meeting.description && (
+            <p className="meeting-description">{meeting.description}</p>
+          )}
+        </div>
+        {meeting.canManage && (
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => {
+              setNotice("");
+              setEditing(true);
+            }}
+          >
+            Edit meeting
+          </button>
+        )}
+      </header>
+      {notice && (
+        <p className="meeting-saved-notice" role="status">
+          {notice}
+        </p>
+      )}
+      <div className="meeting-detail-layout">
+        <div className="meeting-main-column">
+          <section className="meeting-section" aria-labelledby="agenda-heading">
+            <h2 id="agenda-heading">Agenda</h2>
+            {meeting.agenda ? (
+              <p className="meeting-text">{meeting.agenda}</p>
+            ) : (
+              <p className="meeting-empty-copy">No agenda added yet.</p>
+            )}
+          </section>
+          <MeetingNotes meeting={meeting} onChange={onChange} />
+          <section
+            className="meeting-section"
+            aria-labelledby="decisions-heading"
+          >
+            <div className="meeting-section-heading">
+              <h2 id="decisions-heading">Decisions</h2>
+              <span className="meeting-count">{meeting.decisions.length}</span>
+            </div>
+            {meeting.decisions.length ? (
+              <ul className="meeting-record-list">
+                {meeting.decisions.map((decision) => (
+                  <li key={decision.id}>
+                    <p className="meeting-text">{decision.description}</p>
+                    <p className="meeting-record-meta">
+                      {decision.authorName} ·{" "}
+                      <time dateTime={decision.createdAt}>
+                        {dateTime(decision.createdAt)}
+                      </time>
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="meeting-empty-copy">No decisions recorded yet.</p>
+            )}
+          </section>
+          <section
+            className="meeting-section"
+            aria-labelledby="action-items-heading"
+          >
+            <div className="meeting-section-heading">
+              <h2 id="action-items-heading">Action items</h2>
+              <span className="meeting-count">
+                {meeting.actionItems.length}
+              </span>
+            </div>
+            {meeting.actionItems.length ? (
+              <ul className="meeting-record-list">
+                {meeting.actionItems.map((item) => (
+                  <li key={item.id}>
+                    <div className="meeting-item-heading">
+                      <p className="meeting-text">{item.description}</p>
+                      <span className={`meeting-status status-${item.status}`}>
+                        {statusLabel(item.status)}
+                      </span>
+                    </div>
+                    <p className="meeting-record-meta">
+                      {item.assigneeName} · Due{" "}
+                      <time dateTime={item.dueAt}>{dateTime(item.dueAt)}</time>
+                    </p>
+                    {item.progressNotes && (
+                      <p className="meeting-text meeting-progress">
+                        {item.progressNotes}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="meeting-empty-copy">
+                No action items assigned yet.
+              </p>
+            )}
+          </section>
+        </div>
+        <aside className="meeting-side-column">
+          <section
+            className="meeting-section meeting-overview"
+            aria-labelledby="when-heading"
+          >
+            <h2 id="when-heading">Meeting details</h2>
+            <div className="meeting-schedule">
+              <Icon name="calendar" size={20} />
+              <div>
+                <time dateTime={meeting.startsAt}>
+                  {dateTime(meeting.startsAt)}
+                </time>
+                {meeting.endsAt && (
+                  <p>
+                    to{" "}
+                    <time dateTime={meeting.endsAt}>
+                      {dateTime(meeting.endsAt)}
+                    </time>
+                  </p>
+                )}
+                <p className="meeting-record-meta">
+                  {Intl.DateTimeFormat().resolvedOptions().timeZone}
+                </p>
+              </div>
+            </div>
+            <dl className="meeting-owner-details">
+              <dt>Organized by</dt>
+              <dd>{meeting.ownerName}</dd>
+            </dl>
+          </section>
+          <section
+            className="meeting-section"
+            aria-labelledby="participants-heading"
+          >
+            <div className="meeting-section-heading">
+              <h2 id="participants-heading">Participants</h2>
+              <span className="meeting-count">
+                {meeting.participants.length}
+              </span>
+            </div>
+            <ul className="meeting-people">
+              {meeting.participants.map((user) => (
+                <li key={user.id}>
+                  <span className="person-avatar" aria-hidden="true">
+                    {user.displayName.trim().charAt(0).toUpperCase()}
+                  </span>
+                  <span>
+                    {user.displayName}
+                    {user.isOwner && <small>Meeting owner</small>}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </aside>
+      </div>
+      {editing && (
+        <MeetingDialog
+          title="Edit meeting"
+          pending={pending}
+          onClose={() => setEditing(false)}
+        >
+          <MeetingForm
+            initial={meeting}
+            users={users}
+            ownerId={meeting.ownerId}
+            onSave={saveDetails}
+            onCancel={() => setEditing(false)}
+            onPendingChange={setPending}
+            submitLabel="Save changes"
+          />
+        </MeetingDialog>
+      )}
+    </main>
+  );
+}
+
+function MeetingNotes({
+  meeting,
+  onChange,
+}: {
+  meeting: MeetingDetails;
+  onChange: (meeting: MeetingDetails) => void;
+}) {
+  const [notes, setNotes] = useState(meeting.notes);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const busy = useRef(false);
+  const dirty = notes !== meeting.notes;
+  async function save() {
+    if (busy.current || !dirty) return;
+    busy.current = true;
+    setPending(true);
+    setError("");
+    setNotice("");
+    try {
+      const data = await updateMeeting(meeting.id, { notes });
+      onChange(data.meeting);
+      setNotes(data.meeting.notes);
+      setNotice("Notes saved.");
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "We couldn't save your notes. Please try again.",
+      );
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+  return (
+    <section
+      className="meeting-section meeting-notes"
+      aria-labelledby="notes-heading"
+    >
+      <h2 id="notes-heading">Notes</h2>
+      {meeting.canManage ? (
+        <form
+          className="auth-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void save();
+          }}
+          aria-busy={pending}
+        >
+          <label className="visually-hidden" htmlFor="meeting-notes">
+            Meeting notes
+          </label>
+          <textarea
+            id="meeting-notes"
+            value={notes}
+            maxLength={20000}
+            rows={8}
+            disabled={pending}
+            placeholder="Add your meeting notes here."
+            onChange={(event) => {
+              setNotes(event.target.value);
+              setNotice("");
+            }}
+          />
+          {error && (
+            <p className="auth-alert" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="notes-actions">
+            <span className="notes-status" role="status">
+              {dirty ? "Unsaved changes" : notice}
+            </span>
+            <div>
+              {dirty && (
+                <button
+                  type="button"
+                  className="button button-quiet"
+                  disabled={pending}
+                  onClick={() => {
+                    setNotes(meeting.notes);
+                    setError("");
+                  }}
+                >
+                  Discard changes
+                </button>
+              )}
+              <button
+                type="submit"
+                className="button button-primary"
+                disabled={pending || !dirty}
+              >
+                {pending ? "Saving…" : "Save notes"}
+              </button>
+            </div>
+          </div>
+        </form>
+      ) : meeting.notes ? (
+        <p className="meeting-text">{meeting.notes}</p>
+      ) : (
+        <p className="meeting-empty-copy">No notes added yet.</p>
+      )}
+    </section>
+  );
+}
