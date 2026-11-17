@@ -1,41 +1,30 @@
 "use client";
 
-import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { useCallback, useRef, useState, type SubmitEvent } from "react";
 import { fetchProfile, updateProfile, type Profile } from "../lib/api";
+import { AuthGate } from "./auth-gate";
 
 export function ProfileContent() {
   const [profile, setProfile] = useState<Profile | null>(null);
-  const [email, setEmail] = useState("");
-  const [enabled, setEnabled] = useState(false);
+  const prepare = useCallback(async (signal: AbortSignal) => {
+    const loaded = await fetchProfile(signal);
+    if (!signal.aborted) setProfile(loaded);
+  }, []);
+
+  return (
+    <AuthGate prepare={prepare}>
+      {profile && <ProfileForm initialProfile={profile} />}
+    </AuthGate>
+  );
+}
+
+function ProfileForm({ initialProfile }: { initialProfile: Profile }) {
+  const [email, setEmail] = useState(initialProfile.notificationEmail ?? "");
+  const [enabled, setEnabled] = useState(initialProfile.notificationsEnabled);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(false);
-  const [retry, setRetry] = useState(0);
   const busy = useRef(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchProfile(controller.signal)
-      .then((value) => {
-        if (controller.signal.aborted) return;
-        setProfile(value);
-        setEmail(value.notificationEmail ?? "");
-        setEnabled(value.notificationsEnabled);
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted)
-          setError(
-            err instanceof Error
-              ? err.message
-              : "We couldn't load your profile.",
-          );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [retry]);
 
   async function save(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -59,7 +48,6 @@ export function ProfileContent() {
         notificationEmail: address || null,
         notificationsEnabled: enabled,
       });
-      setProfile(updated);
       setEmail(updated.notificationEmail ?? "");
       setEnabled(updated.notificationsEnabled);
       setNotice("Preferences saved.");
@@ -78,98 +66,78 @@ export function ProfileContent() {
   return (
     <main id="main-content" className="page-width profile-page">
       <h1>Your profile</h1>
-      {loading ? (
-        <p role="status">Loading your profile…</p>
-      ) : !profile ? (
-        <section>
-          <p className="auth-alert" role="alert">
-            {error}
-          </p>
-          <button
-            className="button button-quiet"
-            onClick={() => {
-              setError("");
-              setLoading(true);
-              setRetry((value) => value + 1);
-            }}
-          >
-            Try again
-          </button>
+      <div className="profile-layout">
+        <section
+          className="profile-identity"
+          aria-labelledby="profile-details-title"
+        >
+          <h2 id="profile-details-title">Account details</h2>
+          <dl>
+            <div>
+              <dt>Name</dt>
+              <dd>{initialProfile.displayName}</dd>
+            </div>
+            <div>
+              <dt>Email</dt>
+              <dd>{initialProfile.email}</dd>
+            </div>
+          </dl>
         </section>
-      ) : (
-        <div className="profile-layout">
-          <section
-            className="profile-identity"
-            aria-labelledby="profile-details-title"
+        <section
+          className="profile-preferences"
+          aria-labelledby="preferences-title"
+        >
+          <h2 id="preferences-title">Notification preferences</h2>
+          <p className="auth-card-copy">
+            Choose where you would like to receive action-item reminders.
+          </p>
+          <form
+            className="auth-form"
+            onSubmit={save}
+            aria-busy={pending}
+            noValidate
           >
-            <h2 id="profile-details-title">Account details</h2>
-            <dl>
-              <div>
-                <dt>Name</dt>
-                <dd>{profile.displayName}</dd>
+            <fieldset disabled={pending}>
+              <div className="auth-field">
+                <label htmlFor="notification-email">Notification email</label>
+                <input
+                  id="notification-email"
+                  type="email"
+                  maxLength={254}
+                  autoComplete="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                />
               </div>
-              <div>
-                <dt>Email</dt>
-                <dd>{profile.email}</dd>
-              </div>
-            </dl>
-          </section>
-          <section
-            className="profile-preferences"
-            aria-labelledby="preferences-title"
-          >
-            <h2 id="preferences-title">Notification preferences</h2>
-            <p className="auth-card-copy">
-              Choose where you would like to receive action-item reminders.
-            </p>
-            <form
-              className="auth-form"
-              onSubmit={save}
-              aria-busy={pending}
-              noValidate
+              <label className="profile-checkbox">
+                <input
+                  type="checkbox"
+                  checked={enabled}
+                  onChange={(event) => setEnabled(event.target.checked)}
+                />
+                <span>Receive deadline reminders</span>
+              </label>
+            </fieldset>
+            {error && (
+              <p className="auth-alert" role="alert">
+                {error}
+              </p>
+            )}
+            {notice && (
+              <p className="profile-notice" role="status">
+                {notice}
+              </p>
+            )}
+            <button
+              className="button button-primary"
+              disabled={pending}
+              type="submit"
             >
-              <fieldset disabled={pending}>
-                <div className="auth-field">
-                  <label htmlFor="notification-email">Notification email</label>
-                  <input
-                    id="notification-email"
-                    type="email"
-                    maxLength={254}
-                    autoComplete="email"
-                    value={email}
-                    onChange={(event) => setEmail(event.target.value)}
-                  />
-                </div>
-                <label className="profile-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={enabled}
-                    onChange={(event) => setEnabled(event.target.checked)}
-                  />
-                  <span>Receive deadline reminders</span>
-                </label>
-              </fieldset>
-              {error && (
-                <p className="auth-alert" role="alert">
-                  {error}
-                </p>
-              )}
-              {notice && (
-                <p className="profile-notice" role="status">
-                  {notice}
-                </p>
-              )}
-              <button
-                className="button button-primary"
-                disabled={pending}
-                type="submit"
-              >
-                {pending ? "Saving…" : "Save preferences"}
-              </button>
-            </form>
-          </section>
-        </div>
-      )}
+              {pending ? "Saving…" : "Save preferences"}
+            </button>
+          </form>
+        </section>
+      </div>
     </main>
   );
 }
