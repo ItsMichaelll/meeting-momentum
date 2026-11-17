@@ -132,6 +132,78 @@ class ApiPermissionTests(unittest.TestCase):
             cur.execute(query, params)
             return cur.fetchone()[0]
 
+    def test_owner_permanently_deletes_meeting_and_linked_records(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO decisions(meeting_id,author_id,description) VALUES(%s,%s,'Decision')",
+                (MEETING, OWNER),
+            )
+            cur.execute(
+                "INSERT INTO reminders(action_item_id,recipient_id,scheduled_for) VALUES(%s,%s,now())",
+                (ITEM, MEMBER),
+            )
+        status, _ = self.call("DELETE", f"/meetings/{MEETING}")
+        self.assertEqual(status, 200)
+        for table in ("meeting_participants", "decisions", "action_items"):
+            self.assertEqual(self.scalar(f"SELECT count(*) FROM {table}"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM reminders"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM users"), 4)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 1)
+        self.assertEqual(
+            self.call("GET", f"/meetings/{OTHER_MEETING}", "other-owner")[0], 200
+        )
+        self.assertEqual(self.call("GET", f"/meetings/{MEETING}")[0], 404)
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 404)
+
+    def test_deletion_removes_self_linked_ai_results(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ai_results(meeting_id,requested_by,kind,service,input_text) VALUES(%s,%s,'summary','bedrock','Notes') RETURNING id",
+                (MEETING, OWNER),
+            )
+            first = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO ai_results(meeting_id,requested_by,kind,service,input_text,input_result_id) VALUES(%s,%s,'summary','bedrock','Notes',%s)",
+                (MEETING, OWNER, first),
+            )
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 0)
+
+    def test_deletion_does_not_orphan_uploaded_files(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO uploaded_files(meeting_id,uploaded_by,kind,original_name,content_type,s3_bucket,s3_key) VALUES(%s,%s,'document','notes.txt','text/plain','test-bucket','notes.txt')",
+                (MEETING, OWNER),
+            )
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 1)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+
+    def test_only_meeting_owner_can_delete(self):
+        for subject, expected in (
+            ("member", 403),
+            ("outsider", 404),
+            ("other-owner", 404),
+        ):
+            self.assertEqual(
+                self.call("DELETE", f"/meetings/{MEETING}", subject)[0], expected
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+        request = event("DELETE", f"/meetings/{MEETING}")
+        request["requestContext"] = {}
+        self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 401)
+
+    def test_deletion_preserves_links_to_external_jobs(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO reminders(action_item_id,recipient_id,scheduled_for,scheduler_name) VALUES(%s,%s,now(),'external-schedule')",
+                (ITEM, MEMBER),
+            )
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+        self.assertEqual(self.scalar("SELECT count(*) FROM reminders"), 1)
+
     def test_new_account_gets_one_profile_without_manual_inserts(self):
         status, first = self.call("GET", "/profile", "new-user")
         self.assertEqual(status, 200)

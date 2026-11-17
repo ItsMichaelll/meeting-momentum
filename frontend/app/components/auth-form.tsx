@@ -10,6 +10,7 @@ import {
   signUp,
 } from "aws-amplify/auth";
 import { configureAuth } from "../lib/auth";
+import { SuccessNotice } from "./success-notice";
 
 type Mode = "sign-in" | "register";
 
@@ -329,9 +330,11 @@ export function AuthForm({ mode }: { mode: Mode }) {
                 </p>
               )}
               {notice && (
-                <p className="auth-notice" role="status">
-                  {notice}
-                </p>
+                <SuccessNotice
+                  title="Code sent"
+                  description={notice}
+                  onDismiss={() => setNotice("")}
+                />
               )}
               <button
                 className="button button-primary auth-submit"

@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
-import { useCallback, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  deleteMeeting,
   fetchMeeting,
   fetchUsers,
   updateMeeting,
@@ -15,6 +16,7 @@ import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
 import { MeetingForm } from "./meeting-form";
+import { SuccessNotice } from "./success-notice";
 
 const dateTime = (value: string) =>
   new Date(value).toLocaleString(undefined, {
@@ -78,6 +80,27 @@ function MeetingDetailView({
   users: User[];
   onChange: (meeting: MeetingDetails) => void;
 }) {
+  const router = useRouter();
+  const [deleting, setDeleting] = useState(false);
+  const [deletePending, setDeletePending] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const deletingRef = useRef(false);
+  async function removeMeeting() {
+    if (deletingRef.current) return;
+    deletingRef.current = true;
+    setDeletePending(true);
+    setDeleteError("");
+    try {
+      await deleteMeeting(meeting.id);
+      router.replace("/meetings/");
+    } catch (error) {
+      setDeleteError(
+        error instanceof Error ? error.message : "Please try again.",
+      );
+      deletingRef.current = false;
+      setDeletePending(false);
+    }
+  }
   const [editing, setEditing] = useState(false);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState("");
@@ -85,7 +108,7 @@ function MeetingDetailView({
     const data = await updateMeeting(meeting.id, input);
     onChange(data.meeting);
     setEditing(false);
-    setNotice("Meeting updated.");
+    setNotice("Meeting updated");
   }
   return (
     <main id="main-content" className="page-width meeting-detail-page">
@@ -103,22 +126,37 @@ function MeetingDetailView({
           )}
         </div>
         {meeting.canManage && (
-          <button
-            type="button"
-            className="button button-secondary"
-            onClick={() => {
-              setNotice("");
-              setEditing(true);
-            }}
-          >
-            Edit meeting
-          </button>
+          <div className="meeting-manage-actions">
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => {
+                setNotice("");
+                setEditing(true);
+              }}
+            >
+              Edit meeting
+            </button>
+            <button
+              type="button"
+              className="button button-danger-outline"
+              onClick={() => {
+                setDeleteError("");
+                setDeleting(true);
+              }}
+            >
+              Delete meeting
+            </button>
+          </div>
         )}
       </header>
       {notice && (
-        <p className="meeting-saved-notice" role="status">
-          {notice}
-        </p>
+        <SuccessNotice
+          className="meeting-confirmation"
+          title={notice}
+          description={meeting.title}
+          onDismiss={() => setNotice("")}
+        />
       )}
       <div className="meeting-detail-layout">
         <div className="meeting-main-column">
@@ -252,6 +290,49 @@ function MeetingDetailView({
           </section>
         </aside>
       </div>
+      {deleting && (
+        <MeetingDialog
+          title="Delete meeting?"
+          pending={deletePending}
+          onClose={() => {
+            if (!deletingRef.current) setDeleting(false);
+          }}
+        >
+          <div
+            className="meeting-delete-confirmation"
+            aria-busy={deletePending}
+          >
+            <p>
+              Permanently delete “{meeting.title}” and its notes, decisions, and
+              action items? This cannot be undone.
+            </p>
+            {deleteError && (
+              <p className="auth-alert" role="alert">
+                {deleteError}
+              </p>
+            )}
+            <div className="meeting-manage-actions">
+              <button
+                type="button"
+                className="button button-secondary"
+                disabled={deletePending}
+                autoFocus
+                onClick={() => setDeleting(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="button button-danger"
+                disabled={deletePending}
+                onClick={() => void removeMeeting()}
+              >
+                {deletePending ? "Deleting…" : "Delete permanently"}
+              </button>
+            </div>
+          </div>
+        </MeetingDialog>
+      )}
       {editing && (
         <MeetingDialog
           title="Edit meeting"
@@ -286,6 +367,11 @@ function MeetingNotes({
   const [notice, setNotice] = useState("");
   const busy = useRef(false);
   const dirty = notes !== meeting.notes;
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = window.setTimeout(() => setNotice(""), 4000);
+    return () => window.clearTimeout(timeout);
+  }, [notice]);
   async function save() {
     if (busy.current || !dirty) return;
     busy.current = true;
@@ -296,7 +382,7 @@ function MeetingNotes({
       const data = await updateMeeting(meeting.id, { notes });
       onChange(data.meeting);
       setNotes(data.meeting.notes);
-      setNotice("Notes saved.");
+      setNotice("Notes saved");
     } catch (err) {
       setError(
         err instanceof Error
@@ -344,7 +430,11 @@ function MeetingNotes({
             </p>
           )}
           <div className="notes-actions">
-            <span className="notes-status" role="status">
+            <span
+              className={dirty ? "notes-status" : "notes-saved"}
+              role="status"
+              aria-atomic="true"
+            >
               {dirty ? "Unsaved changes" : notice}
             </span>
             <div>

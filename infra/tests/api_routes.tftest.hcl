@@ -16,6 +16,11 @@ run "application_routes_require_cognito" {
   }
 
   assert {
+    condition     = contains(keys(jsondecode(aws_api_gateway_rest_api.this.body).paths["/meetings/{meetingId}"]), "delete")
+    error_message = "Meeting deletion must be exposed."
+  }
+
+  assert {
     condition = alltrue(flatten([
       for path, definition in jsondecode(aws_api_gateway_rest_api.this.body).paths : [
         for method, operation in definition : try(length(operation.security) == 1 && length(operation.security[0].Cognito) == 0, false)
