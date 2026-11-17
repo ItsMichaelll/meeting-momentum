@@ -316,8 +316,9 @@ export function AuthForm({ mode }: { mode: Mode }) {
                   )}
                   {mode === "register" && (
                     <p id="password-hint" className="auth-hint">
-                      Password must be at least 6 characters long, including an uppercase letter, a
-                      lowercase letter, a number, and a special character.
+                      Password must be at least 6 characters long, including an
+                      uppercase letter, a lowercase letter, a number, and a
+                      special character.
                     </p>
                   )}
                 </div>
