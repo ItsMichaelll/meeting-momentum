@@ -112,19 +112,7 @@ export function ProfileContent() {
                 <dt>Email</dt>
                 <dd>{profile.email}</dd>
               </div>
-              <div>
-                <dt>User type</dt>
-                <dd>
-                  {profile.userType === "meeting_owner"
-                    ? "Meeting owner"
-                    : "Team member"}
-                </dd>
-              </div>
             </dl>
-            <p className="auth-hint">
-              You can create meetings and manage the ones you own. Your account
-              details come from your sign-in account.
-            </p>
           </section>
           <section
             className="profile-preferences"
@@ -150,7 +138,6 @@ export function ProfileContent() {
                     autoComplete="email"
                     value={email}
                     onChange={(event) => setEmail(event.target.value)}
-                    aria-describedby="notification-hint"
                   />
                 </div>
                 <label className="profile-checkbox">
@@ -162,18 +149,16 @@ export function ProfileContent() {
                   <span>Receive deadline reminders</span>
                 </label>
               </fieldset>
-              <p id="notification-hint" className="auth-hint">
-                These preferences are saved now. Reminder delivery and email
-                confirmation will be added separately.
-              </p>
               {error && (
                 <p className="auth-alert" role="alert">
                   {error}
                 </p>
               )}
-              <p className="profile-notice" role="status">
-                {notice}
-              </p>
+              {notice && (
+                <p className="profile-notice" role="status">
+                  {notice}
+                </p>
+              )}
               <button
                 className="button button-primary"
                 disabled={pending}
