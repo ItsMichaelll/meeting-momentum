@@ -15,8 +15,9 @@ The Setup workflow builds the package automatically before Terraform runs and
 checks that the driver imports on its Linux runner. Generated files are ignored
 by Git. Rebuild whenever the handler or requirements change.
 
-The handler provides authenticated meeting GET/POST operations. Setup uses a
-separate initializer to create the schema and load sample records.
+The handler provides authenticated profile, meeting, participant and action-item
+operations. Setup uses a separate initializer to create the schema and load sample
+records.
 
 ## Initialize appdb
 
@@ -44,3 +45,116 @@ Lambda and database CI. Run the credential-free Setup/reporting unit tests with:
 ```sh
 python3 -m unittest discover -s backend/tests -v
 ```
+
+## Profiles and access rules
+
+Every protected request creates or reuses the profile matching the **verified
+Cognito `sub`** forwarded by API Gateway. Name and sign-in email come from that
+identity. No manual profile insert or admin account is needed.
+
+New profiles start as `team_member`. Any signed-in user may create a meeting;
+creation makes them its owner and updates their profile label to `meeting_owner`.
+That label never authorizes access to other meetings. Ownership comes from the
+specific meeting's `owner_id`, and the owner remains a participant.
+
+- Owners and participants can read a meeting's details, notes, decisions and items.
+- Only that meeting's owner can edit its fields or add/remove participants.
+- Only an item's assignee can update its progress or complete/reopen it. The
+  meeting owner can read these updates but cannot submit them for the assignee.
+- Meeting lists include only owned/joined meetings. The action-item API includes
+  only assigned items and items belonging to the caller's own meetings.
+- Unknown and inaccessible records both return `404`. A participant attempting an
+  owner-only operation receives `403`. Invalid input returns `400`.
+
+The frontend's `/profile/` page displays identity and user type and saves
+notification preferences. Saving preferences does not create SNS subscriptions or
+send reminders; the reminder ticket will implement delivery/confirmation.
+
+### API contract
+
+Paths below are relative to the API Gateway stage (`/prod` by default). All
+application methods require an ID token in `X-Auth-Token`; CORS `OPTIONS` is public.
+The existing `api_invoke_url` still ends with `/meetings`, and the frontend derives
+sibling routes from it. No new environment values are required.
+
+- `GET /profile` → `{ profile: { id, displayName, email, userType,
+notificationEmail, notificationsEnabled } }`.
+- `PATCH /profile` accepts only `notificationEmail` (string or `null`) and
+  `notificationsEnabled` (boolean). There is no caller-selected profile ID.
+- `GET /users` → `{ users: [{ id, displayName }] }` for participant selection.
+  It does not expose other users' emails, preferences or Cognito subjects.
+- `GET /meetings` → `{ meetings: [{ id, title, startsAt, endsAt, ownerId,
+canManage }] }`.
+- `POST /meetings` accepts `title`, `startsAt`, and optional `endsAt`; the owner
+  always comes from the authenticated identity. Returns `{ meeting }` with `201`.
+- `GET /meetings/{meetingId}` → `{ meeting }`, including information,
+  `participants`, `decisions`, `actionItems`, and `canManage`.
+- `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
+  `startsAt`, `endsAt`, and `status` (`scheduled`, `completed`, `cancelled`).
+- `POST /meetings/{meetingId}/participants` accepts `{ userId }`. Adding an
+  existing participant succeeds without creating a duplicate.
+- `DELETE /meetings/{meetingId}/participants/{userId}` removes membership.
+  The owner cannot be removed. Removing membership does not remove independently
+  assigned action items or the assignee's right to update those items.
+- `GET /action-items` → `{ actionItems }`, including `canUpdateProgress`.
+- `PATCH /action-items/{itemId}` accepts `progressNotes` and/or `status`
+  (`open`, `in_progress`, `completed`). Completion time is maintained by the API.
+
+Timestamps must include a timezone, for example `2026-12-01T10:00:00Z`.
+Client-supplied identity, ownership, role and completion-time fields are rejected.
+
+The current seed uses **placeholder** Cognito subjects, not sign-in accounts. Real
+accounts will not automatically inherit those sample records. If a seed provides
+real subjects, matching profiles retain their seeded IDs, memberships and type.
+Email matching is deliberately not used to claim another profile.
+
+## Test profile and permission behavior locally
+
+Start Docker Desktop. From the repository root, create a disposable local database
+and Python environment (Python 3.12 recommended):
+
+```sh
+python3 -m venv /tmp/mm-api-tests
+/tmp/mm-api-tests/bin/python -m pip install -r backend/requirements.txt boto3
+
+docker run -d --rm --name mm-api-tests \
+  -e POSTGRES_PASSWORD=local-test -e POSTGRES_DB=mm_api_tests \
+  -p 127.0.0.1:55434:5432 postgres:18
+```
+
+Once `docker exec mm-api-tests pg_isready -U postgres` reports ready, run:
+
+```sh
+MM_RUN_DATABASE_TESTS=true \
+PGHOST=127.0.0.1 PGPORT=55434 PGUSER=postgres \
+PGPASSWORD=local-test PGDATABASE=mm_api_tests \
+/tmp/mm-api-tests/bin/python -m unittest discover -s backend/tests -v
+
+docker stop mm-api-tests
+```
+
+The API tests create and drop a separate fixture schema. They verify real SQL
+behavior for profile reuse, seed matching, scoped reads, ownership, participant
+management, assignee updates and unauthorized/invalid requests. They do not
+contact AWS. PR checks run them on PostgreSQL 16 and 18 automatically.
+
+### Live verification after deployment
+
+Run Setup from this branch in your own GitHub environment. For an already
+initialized database, select **Verify existing tables**; no schema migration is
+needed for these changes. Do not run schema initialization again on existing tables.
+
+1. Sign in with a newly registered account. Open **Profile**, save notification
+   preferences, and refresh to confirm persistence.
+2. Create a meeting as account A. Account B must not see it until A adds B via the
+   participant API. The participant-picker UI belongs to the meeting-management ticket.
+3. As B, read that meeting and try an owner-only edit: reading succeeds and editing
+   returns `403`. An unrelated account C must receive `404` for its detail URL and
+   have no entry for it in the meeting list.
+4. As A, remove B and confirm B can no longer read the meeting. Owning a separate
+   meeting must not allow B to edit A's meeting.
+5. Missing/invalid tokens must be rejected by API Gateway. The local tests exercise
+   Lambda's missing-authorizer boundary; live token verification happens in AWS.
+
+The meeting-details and action-item screens are separate tickets; this branch
+provides their protected API foundation rather than their full interfaces.

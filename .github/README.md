@@ -59,8 +59,9 @@ pre-commit run --all-files --hook-stage pre-commit
 ## PR checks
 
 Database jobs create an isolated PostgreSQL 16/18 database, run constraints, load
-seed data, and query the required sample-data minimums. Setup behavior is also
-unit-tested without AWS credentials.
+seed data, and query the required sample-data minimums. API tests use a separate
+fixture schema to verify profile identity, meeting permissions and assignee updates.
+Setup behavior is also unit-tested without AWS credentials.
 
 Frontend install, lint, typecheck, and build have separate results. Lint/type
 errors are annotated on source files; a failed check does not prevent the other
@@ -69,7 +70,9 @@ commands. Full logs and ESLint JSON are in the `frontend-diagnostics` artifact.
 A final reporting step fails the job if any check failed.
 
 Terraform remains check-only: CI prints the formatting diff and fix command,
-continues to validation, and then fails if formatting needs correction.
+continues to validation, and then fails if formatting needs correction. A mocked
+provider test also checks that every application route requires Cognito and has
+CORS preflight configured; it does not call AWS.
 
 ## Setup / teardown
 

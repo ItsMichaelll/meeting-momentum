@@ -38,3 +38,17 @@ pnpm dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000), or the local URL printed in the terminal if port 3000 is in use. Changes update automatically. Press `Ctrl+C` to stop the server.
+
+## Profiles and permissions
+
+The API must be deployed with the profile/permission routes for this branch.
+The three environment values above are unchanged. On an existing database, use
+the workflow's **Verify existing tables** option rather than initializing it again.
+
+After signing in, open **Profile** to see your account details and save
+notification preferences. Your database profile is created automatically. Any
+signed-in user can create a meeting and manage that meeting; lists show only
+meetings they own or have joined. No admin role selection is needed.
+
+Sample profiles use placeholder Cognito subjects. A new registration will start
+with an empty meeting list rather than inherit the sample users' records.
