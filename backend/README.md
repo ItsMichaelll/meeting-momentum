@@ -81,16 +81,23 @@ sibling routes from it. No new environment values are required.
 notificationEmail, notificationsEnabled } }`.
 - `PATCH /profile` accepts only `notificationEmail` (string or `null`) and
   `notificationsEnabled` (boolean). There is no caller-selected profile ID.
-- `GET /users` → `{ users: [{ id, displayName }] }` for participant selection.
+- `GET /users` → `{ users: [{ id, displayName }], currentUserId }` for participant selection.
   It does not expose other users' emails, preferences or Cognito subjects.
 - `GET /meetings` → `{ meetings: [{ id, title, startsAt, endsAt, ownerId,
 canManage }] }`.
-- `POST /meetings` accepts `title`, `startsAt`, and optional `endsAt`; the owner
-  always comes from the authenticated identity. Returns `{ meeting }` with `201`.
+- `POST /meetings` accepts `title`, `startsAt`, optional `endsAt`, `description`,
+  `agenda`, `status`, and `participantIds`. The owner always comes from the verified
+  identity, is included automatically, and cannot be removed. Returns full
+  `{ meeting }` details with `201`. Defaults preserve the original minimal request.
 - `GET /meetings/{meetingId}` → `{ meeting }`, including information,
-  `participants`, `decisions`, `actionItems`, and `canManage`.
+  `ownerName`, `participants`, `decisions`, `actionItems`, and `canManage`.
+  Action items include `assigneeName`.
 - `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
-  `startsAt`, `endsAt`, and `status` (`scheduled`, `completed`, `cancelled`).
+  `startsAt`, `endsAt`, `participantIds`, and `status` (`scheduled`, `completed`,
+  `cancelled`). A supplied participant list replaces membership atomically with
+  the field edits, deduplicates IDs, and retains the owner. Omitting the list
+  preserves membership. Notes-only updates preserve other fields. Returns full
+  `{ meeting }` details.
 - `POST /meetings/{meetingId}/participants` accepts `{ userId }`. Adding an
   existing participant succeeds without creating a duplicate.
 - `DELETE /meetings/{meetingId}/participants/{userId}` removes membership.
@@ -146,8 +153,9 @@ needed for these changes. Do not run schema initialization again on existing tab
 
 1. Sign in with a newly registered account. Open **Profile**, save notification
    preferences, and refresh to confirm persistence.
-2. Create a meeting as account A. Account B must not see it until A adds B via the
-   participant API. The participant-picker UI belongs to the meeting-management ticket.
+2. Create a meeting as account A with participants, agenda, dates and status.
+   Account B must not see it until A adds B in **Edit meeting**. Verify that the
+   saved participant list and other fields survive a refresh.
 3. As B, read that meeting and try an owner-only edit: reading succeeds and editing
    returns `403`. An unrelated account C must receive `404` for its detail URL and
    have no entry for it in the meeting list.
@@ -156,5 +164,12 @@ needed for these changes. Do not run schema initialization again on existing tab
 5. Missing/invalid tokens must be rejected by API Gateway. The local tests exercise
    Lambda's missing-authorizer boundary; live token verification happens in AWS.
 
-The meeting-details and action-item screens are separate tickets; this branch
-provides their protected API foundation rather than their full interfaces.
+Meeting cards open `/meetings/details/?id=<uuid>`. This is a statically exported
+page, so refresh and direct links work on S3 without a Next.js server. Owners can
+edit the meeting and save or clear notes; participants see a read-only view. The
+page also displays existing decisions and action items. Creation/editing of
+those records and the dedicated Action Items screen remain separate tickets.
+
+For live verification, also open a detail link in a new tab, refresh after saving
+notes, and confirm inaccessible/invalid IDs show a recoverable error with a link
+back to Meetings. No database migration or new environment values are required.

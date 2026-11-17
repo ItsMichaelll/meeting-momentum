@@ -5,6 +5,10 @@ import { useRouter } from "next/navigation";
 import { getCurrentUser } from "aws-amplify/auth";
 import { configureAuth } from "../lib/auth";
 import { fetchProfile } from "../lib/api";
+import Link from "next/link";
+import { PageLoading } from "./page-loading";
+import { errorMessage } from "../lib/errors";
+import { Icon } from "./icons";
 
 type Status = "checking" | "allowed" | "redirecting" | "error";
 
@@ -12,10 +16,12 @@ export function AuthGate({
   children,
   guestOnly = false,
   prepare,
+  errorLink,
 }: {
   children: ReactNode;
   guestOnly?: boolean;
   prepare?: (signal: AbortSignal) => Promise<void>;
+  errorLink?: { href: string; label: string };
 }) {
   const router = useRouter();
   const [error, setError] = useState("");
@@ -48,11 +54,7 @@ export function AuthGate({
             else await fetchProfile(signal);
           } catch (err) {
             if (active && !signal.aborted) {
-              setError(
-                err instanceof Error
-                  ? err.message
-                  : "We couldn't load this page.",
-              );
+              setError(errorMessage(err, "Please try again in a moment."));
               setStatus("error");
             }
             return;
@@ -71,37 +73,33 @@ export function AuthGate({
   }, [guestOnly, router, retry, prepare]);
   if (status === "error")
     return (
-      <main id="main-content" className="page-width empty-page">
-        <p className="auth-alert" role="alert">
-          {error}
-        </p>
-        <button
-          className="button button-quiet"
-          onClick={() => {
-            setStatus("checking");
-            setRetry((value) => value + 1);
-          }}
-        >
-          Try again
-        </button>
+      <main id="main-content" className="page-width page-error">
+        <section className="page-error-card" aria-labelledby="page-error-title">
+          <div className="page-error-icon">
+            <Icon name="refresh" size={24} />
+          </div>
+          <h1 id="page-error-title">Couldn’t load this page</h1>
+          <p role="alert">{error}</p>
+          <div className="page-error-actions">
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => {
+                setStatus("checking");
+                setRetry((value) => value + 1);
+              }}
+            >
+              <Icon name="refresh" size={17} /> Try again
+            </button>
+            {errorLink && (
+              <Link className="button button-quiet" href={errorLink.href}>
+                {errorLink.label}
+              </Link>
+            )}
+          </div>
+        </section>
       </main>
     );
-  if (status !== "allowed")
-    return (
-      <main
-        id="main-content"
-        className="page-width session-loading"
-        aria-busy="true"
-      >
-        <div role="status">
-          <span className="session-spinner" aria-hidden="true" />
-          <span className="visually-hidden">
-            {status === "checking"
-              ? "Checking your session…"
-              : "Taking you to the right page…"}
-          </span>
-        </div>
-      </main>
-    );
+  if (status !== "allowed") return <PageLoading />;
   return children;
 }

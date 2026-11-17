@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "./icons";
+import { CloseButton } from "./close-button";
 
 const pad = (value: number) => String(value).padStart(2, "0");
 const dayKey = (date: Date) =>
@@ -196,14 +197,10 @@ export function DateTimePicker({
           <h2 id={`${id}-heading`}>
             {label === "Starts" ? "Start date & time" : "End date & time"}
           </h2>
-          <button
-            className="date-picker-close"
-            type="button"
-            aria-label="Close date picker"
+          <CloseButton
+            label="Close date picker"
             onClick={() => setOpen(false)}
-          >
-            ×
-          </button>
+          />
         </div>
         <p id={`${id}-help`} className="auth-hint">
           Choose a day, then set your local time.

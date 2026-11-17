@@ -56,7 +56,11 @@ export function SiteNav() {
           <Link
             key={href}
             href={href}
-            aria-current={pathname === href ? "page" : undefined}
+            aria-current={
+              (href === "/" ? pathname === href : pathname.startsWith(href))
+                ? "page"
+                : undefined
+            }
           >
             {label}
           </Link>

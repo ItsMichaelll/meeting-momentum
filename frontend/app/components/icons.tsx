@@ -1,7 +1,21 @@
 import type { ReactNode } from "react";
 
-type IconName = "arrow" | "calendar" | "check" | "note" | "check-circle";
+type IconName =
+  | "arrow"
+  | "calendar"
+  | "check"
+  | "note"
+  | "check-circle"
+  | "close"
+  | "refresh";
 const paths: Record<IconName, ReactNode> = {
+  refresh: (
+    <>
+      <path d="M20 7v5h-5M4 17v-5h5" />
+      <path d="M6.1 6.1A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.9 5.9" />
+    </>
+  ),
+  close: <path d="m6 6 12 12M18 6 6 18" />,
   arrow: <path d="M4 12h15m-6-6 6 6-6 6" />,
   calendar: (
     <>

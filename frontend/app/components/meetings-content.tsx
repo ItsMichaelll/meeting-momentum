@@ -1,35 +1,34 @@
 "use client";
 
-import { useCallback, useRef, useState, type SubmitEvent } from "react";
-import { fetchMeetings, createMeeting } from "../lib/api";
+import Link from "next/link";
+import { useCallback, useState } from "react";
+import {
+  fetchMeetings,
+  fetchUsers,
+  createMeeting,
+  type MeetingInput,
+  type MeetingSummary,
+  type User,
+} from "../lib/api";
 import { Icon } from "./icons";
 import { AuthGate } from "./auth-gate";
-import { DateTimePicker } from "./date-time-picker";
+import { MeetingForm } from "./meeting-form";
+import { MeetingDialog } from "./meeting-dialog";
 
-type Meeting = {
-  id: string;
-  title: string;
-  startsAt: string;
-  endsAt: string | null;
-};
+export function meetingUrl(id: string) {
+  return `/meetings/details/?id=${encodeURIComponent(id)}`;
+}
 
-function MeetingCard({ meeting }: { meeting: Meeting }) {
+function MeetingCard({ meeting }: { meeting: MeetingSummary }) {
   const start = new Date(meeting.startsAt);
   const end = meeting.endsAt ? new Date(meeting.endsAt) : null;
-  const minutes = end
-    ? Math.round((end.getTime() - start.getTime()) / 60000)
-    : null;
-  const duration =
-    minutes === null
-      ? null
-      : minutes < 60
-        ? `${minutes} min`
-        : `${Math.floor(minutes / 60)} hr${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
-  const timeOptions = { hour: "numeric", minute: "2-digit" } as const;
-
+  const options = { hour: "numeric", minute: "2-digit" } as const;
   return (
     <li>
-      <article className="meeting-card">
+      <Link
+        href={meetingUrl(meeting.id)}
+        className="meeting-card meeting-card-link"
+      >
         <div className="meeting-date" aria-hidden="true">
           <span>{start.toLocaleDateString(undefined, { month: "short" })}</span>
           <strong>{start.getDate()}</strong>
@@ -47,185 +46,89 @@ function MeetingCard({ meeting }: { meeting: Meeting }) {
             </time>
           </p>
           <p className="meeting-time">
-            {start.toLocaleTimeString(undefined, timeOptions)}
+            {start.toLocaleTimeString(undefined, options)}
             {end && (
               <>
                 {" "}
-                – {end.toLocaleTimeString(undefined, timeOptions)}
+                – {end.toLocaleTimeString(undefined, options)}
                 {end.toDateString() !== start.toDateString() && (
-                  <>
-                    {" "}
-                    (
-                    {end.toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      year: "numeric",
-                    })}
-                    )
-                  </>
+                  <> ({end.toLocaleDateString()})</>
                 )}
               </>
             )}
           </p>
         </div>
-        {duration && <span className="meeting-duration">{duration}</span>}
-      </article>
+        <span
+          className={`meeting-status status-${meeting.status ?? "scheduled"}`}
+        >
+          {meeting.status === "completed"
+            ? "Completed"
+            : meeting.status === "cancelled"
+              ? "Cancelled"
+              : "Scheduled"}
+        </span>
+        <span className="meeting-card-arrow">
+          <Icon name="arrow" size={18} />
+        </span>
+      </Link>
     </li>
   );
 }
 
 export function MeetingsContent() {
-  const [meetings, setMeetings] = useState<Meeting[]>([]);
+  const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
+  const [directory, setDirectory] = useState<{
+    users: User[];
+    currentUserId: string;
+  }>({ users: [], currentUserId: "" });
+  const [creating, setCreating] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [created, setCreated] = useState<MeetingSummary | null>(null);
   const prepare = useCallback(async (signal: AbortSignal) => {
-    // This authenticated endpoint also creates/reuses the caller's profile.
-    // Keep the gate's spinner until both authentication and meeting data are ready.
-    const data = await fetchMeetings(signal);
-    if (!signal.aborted) setMeetings(data.meetings);
+    const [data, users] = await Promise.all([
+      fetchMeetings(signal),
+      fetchUsers(signal),
+    ]);
+    if (!signal.aborted) {
+      setMeetings(data.meetings);
+      setDirectory(users);
+    }
   }, []);
-
+  async function create(meeting: MeetingInput) {
+    const data = await createMeeting(meeting);
+    setMeetings((previous) =>
+      [...previous, data.meeting].sort(
+        (a, b) =>
+          new Date(b.startsAt).getTime() - new Date(a.startsAt).getTime(),
+      ),
+    );
+    setCreated(data.meeting);
+    setCreating(false);
+  }
   return (
     <AuthGate prepare={prepare}>
-      <MeetingsWorkspace
-        meetings={meetings}
-        onCreated={(meeting) =>
-          setMeetings((previous) =>
-            [...previous, meeting].sort(
-              (a, b) =>
-                new Date(b.startsAt).getTime() - new Date(a.startsAt).getTime(),
-            ),
-          )
-        }
-      />
-    </AuthGate>
-  );
-}
-
-function MeetingsWorkspace({
-  meetings,
-  onCreated,
-}: {
-  meetings: Meeting[];
-  onCreated: (meeting: Meeting) => void;
-}) {
-  const [title, setTitle] = useState("");
-  const [startsAt, setStartsAt] = useState("");
-  const [endsAt, setEndsAt] = useState("");
-  const [formError, setFormError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [pending, setPending] = useState(false);
-  const busy = useRef(false);
-
-  async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy.current) return;
-    setFormError("");
-    setNotice("");
-    if (!title.trim()) {
-      setFormError("Enter a meeting title.");
-      return;
-    }
-    const start = new Date(startsAt);
-    const end = endsAt ? new Date(endsAt) : null;
-    if (!startsAt || Number.isNaN(start.getTime())) {
-      setFormError("Choose a valid start date and time.");
-      return;
-    }
-    if (end && (Number.isNaN(end.getTime()) || end <= start)) {
-      setFormError("The end time must be after the start time.");
-      return;
-    }
-    busy.current = true;
-    setPending(true);
-    try {
-      const data = await createMeeting({
-        title: title.trim(),
-        startsAt: start.toISOString(),
-        endsAt: end?.toISOString() ?? null,
-      });
-      onCreated(data.meeting);
-      setTitle("");
-      setStartsAt("");
-      setEndsAt("");
-      setNotice("Meeting created.");
-    } catch (err) {
-      setFormError(
-        err instanceof Error
-          ? err.message
-          : "We couldn't create the meeting. Please try again.",
-      );
-    } finally {
-      busy.current = false;
-      setPending(false);
-    }
-  }
-
-  return (
-    <main id="main-content" className="page-width meetings-page">
-      <h1>Meetings</h1>
-      <div className="meetings-layout">
-        <section
-          className="meeting-create-panel"
-          aria-labelledby="create-meeting-title"
-        >
-          <div className="meeting-panel-icon">
-            <Icon name="calendar" size={22} />
-          </div>
-          <h2 id="create-meeting-title">New meeting</h2>
-          <form
-            className="auth-form meeting-form"
-            onSubmit={handleSubmit}
-            aria-busy={pending}
+      <main id="main-content" className="page-width meetings-page">
+        <div className="meetings-page-heading">
+          <h1>Meetings</h1>
+          <button
+            className="button button-primary"
+            type="button"
+            onClick={() => setCreating(true)}
           >
-            <fieldset disabled={pending}>
-              <div className="auth-field">
-                <label htmlFor="meeting-title">Meeting title</label>
-                <input
-                  id="meeting-title"
-                  value={title}
-                  onChange={(event) => setTitle(event.target.value)}
-                  placeholder="e.g. Weekly check-in"
-                  required
-                />
-              </div>
-              <DateTimePicker
-                id="meeting-start"
-                label="Starts"
-                value={startsAt}
-                onChange={setStartsAt}
-              />
-              <DateTimePicker
-                id="meeting-end"
-                label="Ends"
-                value={endsAt}
-                onChange={setEndsAt}
-                optional
-              />
-            </fieldset>
-            <p id="meeting-time-hint" className="auth-hint">
-              Times are in your local timezone.
-            </p>
-            {formError && (
-              <p className="auth-alert" role="alert">
-                {formError}
-              </p>
-            )}
-            <p className="meeting-create-notice" role="status">
-              {notice}
-            </p>
-            <button
-              className="button button-primary auth-submit"
-              type="submit"
-              disabled={pending}
-            >
-              {pending ? "Creating meeting…" : "Create meeting"}
-              <Icon name="arrow" size={18} />
-            </button>
-          </form>
-        </section>
-
+            <span aria-hidden="true">+</span> New meeting
+          </button>
+        </div>
+        {created && (
+          <p className="meeting-saved-notice" role="status">
+            Meeting created.{" "}
+            <Link href={meetingUrl(created.id)}>
+              Open meeting <span aria-hidden="true">→</span>
+            </Link>
+          </p>
+        )}
         <section
-          className="meetings-results"
           aria-labelledby="meeting-list-title"
+          className="meeting-collection"
         >
           <div className="meetings-list-heading">
             <h2 id="meeting-list-title">Your meetings</h2>
@@ -237,17 +140,33 @@ function MeetingsWorkspace({
                 <Icon name="calendar" size={28} />
               </span>
               <h3>No meetings yet</h3>
-              <p>Create a meeting to get started.</p>
+              <p>Create a meeting, or ask its owner to add you.</p>
             </div>
           ) : (
             <ul className="meeting-list">
               {meetings.map((meeting) => (
-                <MeetingCard key={meeting.id} meeting={meeting} />
+                <MeetingCard meeting={meeting} key={meeting.id} />
               ))}
             </ul>
           )}
         </section>
-      </div>
-    </main>
+        {creating && (
+          <MeetingDialog
+            title="New meeting"
+            pending={pending}
+            onClose={() => setCreating(false)}
+          >
+            <MeetingForm
+              users={directory.users}
+              ownerId={directory.currentUserId}
+              onSave={create}
+              onCancel={() => setCreating(false)}
+              onPendingChange={setPending}
+              submitLabel="Create meeting"
+            />
+          </MeetingDialog>
+        )}
+      </main>
+    </AuthGate>
   );
 }
