@@ -1464,9 +1464,6 @@ svg {
   height: 18px;
   accent-color: var(--blue-dark);
 }
-.profile-notice {
-  color: #315b42;
-}
 @media (max-width: 700px) {
   .profile-layout {
     grid-template-columns: 1fr;
@@ -1562,7 +1559,7 @@ svg {
   overflow-wrap: anywhere;
 }
 .meeting-collection {
-  max-width: 960px;
+  width: 100%;
 }
 .meeting-card-link {
   display: grid;
@@ -1606,20 +1603,6 @@ svg {
 .status-cancelled {
   background: #f3eae7;
   color: #86503c;
-}
-.meeting-saved-notice {
-  padding: 13px 17px;
-  margin-bottom: 24px;
-  border: 1px solid #d4e3d2;
-  border-radius: 12px;
-  color: #375e40;
-  background: #f1f7f0;
-  font-size: 14px;
-}
-.meeting-saved-notice a {
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  margin-left: 8px;
 }
 .meeting-dialog {
   width: min(680px, calc(100% - 32px));
@@ -1931,9 +1914,14 @@ svg {
 }
 .notes-actions > div {
   display: flex;
+  align-items: center;
   gap: 10px;
   margin-left: auto;
   flex-wrap: wrap;
+}
+.notes-saved {
+  color: #37664c;
+  font-size: 13px;
 }
 .notes-status {
   color: var(--muted);
@@ -2103,4 +2091,118 @@ svg {
   .page-error-card h1 {
     font-size: 28px;
   }
+}
+
+.success-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 16px 18px;
+  border: 1px solid #a8cbed;
+  border-left: 4px solid var(--blue-dark);
+  border-radius: 15px;
+  background: #f1f7fd;
+  box-shadow: 0 3px 14px #23354d04;
+}
+.success-notice-copy {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.success-notice-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  color: var(--blue-dark);
+  background: #fff;
+  border-radius: 50%;
+}
+.success-notice-copy strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+.success-notice-copy > div > span {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.success-notice-actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-shrink: 0;
+}
+.success-notice-actions .button {
+  min-height: 40px;
+  padding: 8px 14px;
+  font-size: 13px;
+}
+.success-notice-actions .icon-close {
+  border-color: transparent;
+}
+@media (max-width: 600px) {
+  .success-notice {
+    align-items: start;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .success-notice-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+}
+
+.meeting-confirmation {
+  margin-bottom: 28px;
+}
+.success-notice-copy > div {
+  min-width: 0;
+}
+@media (max-width: 600px) {
+  .success-notice {
+    flex-direction: row;
+    gap: 12px;
+  }
+  .success-notice-actions {
+    width: auto;
+  }
+  .success-notice:has(.success-notice-actions .button) {
+    flex-wrap: wrap;
+  }
+}
+
+.meeting-manage-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.button-danger-outline,
+.button-danger {
+  color: #963d36;
+  border: 1px solid #e8d4d1;
+  background: #fcf5f4;
+}
+.button-danger-outline:hover,
+.button-danger:hover {
+  background: #f7e9e7;
+  border-color: #dcb6b1;
+}
+.meeting-delete-confirmation {
+  display: grid;
+  gap: 24px;
+  margin-top: 24px;
+}
+.meeting-delete-confirmation > p {
+  line-height: 1.6;
+}
+.meeting-delete-confirmation .meeting-manage-actions {
+  justify-content: flex-end;
 }

@@ -166,3 +166,7 @@ export function updateMeeting(
     body: JSON.stringify(meeting),
   });
 }
+
+export function deleteMeeting(id: string): Promise<{ message: string }> {
+  return request(`/meetings/${encodeURIComponent(id)}`, { method: "DELETE" });
+}

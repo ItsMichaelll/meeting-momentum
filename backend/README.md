@@ -92,6 +92,10 @@ canManage }] }`.
 - `GET /meetings/{meetingId}` → `{ meeting }`, including information,
   `ownerName`, `participants`, `decisions`, `actionItems`, and `canManage`.
   Action items include `assigneeName`.
+- `DELETE /meetings/{meetingId}` permanently deletes the meeting and its linked
+  database records in one transaction. Only its owner can delete it; user profiles
+  and other meetings are retained. Meetings with linked uploads, external AI jobs,
+  or scheduled reminders return `409` until those external resources are removed.
 - `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
   `startsAt`, `endsAt`, `participantIds`, and `status` (`scheduled`, `completed`,
   `cancelled`). A supplied participant list replaces membership atomically with

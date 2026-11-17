@@ -407,6 +407,38 @@ def _update_action(cur, event, item_id, profile):
     return response(200, {"actionItem": dict(cur.fetchone())})
 
 
+def _delete_meeting(cur, meeting):
+    meeting_id = meeting["id"]
+    # External resources need their own cleanup before their database links vanish.
+    cur.execute(
+        """SELECT EXISTS(SELECT 1 FROM uploaded_files WHERE meeting_id = %s)
+        OR EXISTS(SELECT 1 FROM ai_results WHERE meeting_id = %s
+            AND (external_job_id IS NOT NULL OR result_s3_bucket IS NOT NULL))
+        OR EXISTS(SELECT 1 FROM reminders r JOIN action_items a ON a.id = r.action_item_id
+            WHERE a.meeting_id = %s AND r.scheduler_name IS NOT NULL) AS linked""",
+        (meeting_id, meeting_id, meeting_id),
+    )
+    if cur.fetchone()["linked"]:
+        raise ApiError(
+            409, "Remove linked files and scheduled jobs before deleting this meeting."
+        )
+    cur.execute(
+        "DELETE FROM reminders WHERE action_item_id IN (SELECT id FROM action_items WHERE meeting_id = %s)",
+        (meeting_id,),
+    )
+    cur.execute("DELETE FROM action_items WHERE meeting_id = %s", (meeting_id,))
+    cur.execute("DELETE FROM action_item_drafts WHERE meeting_id = %s", (meeting_id,))
+    cur.execute(
+        "UPDATE ai_results SET input_result_id = NULL WHERE meeting_id = %s",
+        (meeting_id,),
+    )
+    cur.execute("DELETE FROM ai_results WHERE meeting_id = %s", (meeting_id,))
+    cur.execute("DELETE FROM decisions WHERE meeting_id = %s", (meeting_id,))
+    cur.execute("DELETE FROM meeting_participants WHERE meeting_id = %s", (meeting_id,))
+    cur.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
+    return response(200, {"message": "Meeting deleted."})
+
+
 def _dispatch(cur, event, method, path, profile):
     user_id = profile["id"]
     if path == "/profile":
@@ -454,14 +486,16 @@ def _dispatch(cur, event, method, path, profile):
         r"/meetings/([^/]+)(?:/participants(?:/([^/]+))?)?", path
     ):
         parts = path.split("/")
-        if len(parts) == 3 and method in ("GET", "PATCH"):
+        if len(parts) == 3 and method in ("GET", "PATCH", "DELETE"):
             meeting = _meeting(
                 cur,
                 match[1],
                 user_id,
-                owner_only=method == "PATCH",
-                lock=method == "PATCH",
+                owner_only=method != "GET",
+                lock=method != "GET",
             )
+            if method == "DELETE":
+                return _delete_meeting(cur, meeting)
             return (
                 _meeting_details(cur, meeting, user_id)
                 if method == "GET"
