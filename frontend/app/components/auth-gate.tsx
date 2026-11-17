@@ -11,9 +11,11 @@ type Status = "checking" | "allowed" | "redirecting" | "error";
 export function AuthGate({
   children,
   guestOnly = false,
+  prepare,
 }: {
   children: ReactNode;
   guestOnly?: boolean;
+  prepare?: (signal: AbortSignal) => Promise<void>;
 }) {
   const router = useRouter();
   const [error, setError] = useState("");
@@ -21,7 +23,12 @@ export function AuthGate({
   const [status, setStatus] = useState<Status>("checking");
   useEffect(() => {
     let active = true;
+    let controller: AbortController | undefined;
     async function check() {
+      controller?.abort();
+      setStatus("checking");
+      controller = new AbortController();
+      const { signal } = controller;
       let signedIn = false;
       try {
         await configureAuth();
@@ -30,36 +37,38 @@ export function AuthGate({
       } catch {
         /* No active session. */
       }
-      if (!active) return;
+      if (!active || signal.aborted) return;
       if (signedIn === guestOnly) {
         setStatus("redirecting");
         router.replace(guestOnly ? "/meetings/" : "/sign-in/");
       } else {
         if (!guestOnly) {
           try {
-            await fetchProfile();
+            if (prepare) await prepare(signal);
+            else await fetchProfile(signal);
           } catch (err) {
-            if (active) {
+            if (active && !signal.aborted) {
               setError(
                 err instanceof Error
                   ? err.message
-                  : "We couldn't load your profile.",
+                  : "We couldn't load this page.",
               );
               setStatus("error");
             }
             return;
           }
         }
-        if (active) setStatus("allowed");
+        if (active && !signal.aborted) setStatus("allowed");
       }
     }
     void check();
     window.addEventListener("auth-change", check);
     return () => {
       active = false;
+      controller?.abort();
       window.removeEventListener("auth-change", check);
     };
-  }, [guestOnly, router, retry]);
+  }, [guestOnly, router, retry, prepare]);
   if (status === "error")
     return (
       <main id="main-content" className="page-width empty-page">
@@ -81,12 +90,17 @@ export function AuthGate({
     return (
       <main
         id="main-content"
-        className="page-width empty-page"
-        aria-live="polite"
+        className="page-width session-loading"
+        aria-busy="true"
       >
-        {status === "checking"
-          ? "Checking your session…"
-          : "Taking you to the right page…"}
+        <div role="status">
+          <span className="session-spinner" aria-hidden="true" />
+          <span className="visually-hidden">
+            {status === "checking"
+              ? "Checking your session…"
+              : "Taking you to the right page…"}
+          </span>
+        </div>
       </main>
     );
   return children;

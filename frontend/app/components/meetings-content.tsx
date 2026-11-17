@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { useCallback, useRef, useState, type SubmitEvent } from "react";
 import { fetchMeetings, createMeeting } from "../lib/api";
 import { Icon } from "./icons";
+import { AuthGate } from "./auth-gate";
 import { DateTimePicker } from "./date-time-picker";
 
 type Meeting = {
@@ -74,10 +75,38 @@ function MeetingCard({ meeting }: { meeting: Meeting }) {
 }
 
 export function MeetingsContent() {
-  const [error, setError] = useState("");
   const [meetings, setMeetings] = useState<Meeting[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [reload, setReload] = useState(0);
+  const prepare = useCallback(async (signal: AbortSignal) => {
+    // This authenticated endpoint also creates/reuses the caller's profile.
+    // Keep the gate's spinner until both authentication and meeting data are ready.
+    const data = await fetchMeetings(signal);
+    if (!signal.aborted) setMeetings(data.meetings);
+  }, []);
+
+  return (
+    <AuthGate prepare={prepare}>
+      <MeetingsWorkspace
+        meetings={meetings}
+        onCreated={(meeting) =>
+          setMeetings((previous) =>
+            [...previous, meeting].sort(
+              (a, b) =>
+                new Date(b.startsAt).getTime() - new Date(a.startsAt).getTime(),
+            ),
+          )
+        }
+      />
+    </AuthGate>
+  );
+}
+
+function MeetingsWorkspace({
+  meetings,
+  onCreated,
+}: {
+  meetings: Meeting[];
+  onCreated: (meeting: Meeting) => void;
+}) {
   const [title, setTitle] = useState("");
   const [startsAt, setStartsAt] = useState("");
   const [endsAt, setEndsAt] = useState("");
@@ -85,26 +114,6 @@ export function MeetingsContent() {
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void fetchMeetings(controller.signal)
-      .then((data) => {
-        if (!controller.signal.aborted) setMeetings(data.meetings);
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted)
-          setError(
-            err instanceof Error
-              ? err.message
-              : "We couldn't load meetings. Please try again.",
-          );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [reload]);
 
   async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -133,12 +142,7 @@ export function MeetingsContent() {
         startsAt: start.toISOString(),
         endsAt: end?.toISOString() ?? null,
       });
-      setMeetings((previous) =>
-        [...previous, data.meeting].sort(
-          (a, b) =>
-            new Date(b.startsAt).getTime() - new Date(a.startsAt).getTime(),
-        ),
-      );
+      onCreated(data.meeting);
       setTitle("");
       setStartsAt("");
       setEndsAt("");
@@ -222,54 +226,26 @@ export function MeetingsContent() {
         <section
           className="meetings-results"
           aria-labelledby="meeting-list-title"
-          aria-busy={loading}
         >
           <div className="meetings-list-heading">
             <h2 id="meeting-list-title">Your meetings</h2>
-            {!loading && !error && (
-              <span className="meeting-count">{meetings.length}</span>
-            )}
+            <span className="meeting-count">{meetings.length}</span>
           </div>
-          {loading && (
-            <div className="meetings-placeholder" role="status">
-              Loading meetings…
+          {meetings.length === 0 ? (
+            <div className="meetings-placeholder">
+              <span className="meeting-empty-icon">
+                <Icon name="calendar" size={28} />
+              </span>
+              <h3>No meetings yet</h3>
+              <p>Create a meeting to get started.</p>
             </div>
+          ) : (
+            <ul className="meeting-list">
+              {meetings.map((meeting) => (
+                <MeetingCard key={meeting.id} meeting={meeting} />
+              ))}
+            </ul>
           )}
-          {!loading && error && (
-            <div className="meetings-load-error">
-              <p className="auth-alert" role="alert">
-                {error}
-              </p>
-              <button
-                className="button button-quiet"
-                type="button"
-                onClick={() => {
-                  setLoading(true);
-                  setError("");
-                  setReload((value) => value + 1);
-                }}
-              >
-                Try again <Icon name="arrow" size={16} />
-              </button>
-            </div>
-          )}
-          {!loading &&
-            !error &&
-            (meetings.length === 0 ? (
-              <div className="meetings-placeholder">
-                <span className="meeting-empty-icon">
-                  <Icon name="calendar" size={28} />
-                </span>
-                <h3>No meetings yet</h3>
-                <p>Create a meeting to get started.</p>
-              </div>
-            ) : (
-              <ul className="meeting-list">
-                {meetings.map((meeting) => (
-                  <MeetingCard key={meeting.id} meeting={meeting} />
-                ))}
-              </ul>
-            ))}
         </section>
       </div>
     </main>
