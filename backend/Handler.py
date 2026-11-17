@@ -1,14 +1,29 @@
-import json, os, boto3, psycopg2   
+"""Authenticated API. Identity is supplied by API Gateway's Cognito authorizer."""
+
+import base64
+import binascii
+import json
+import logging
+import os
+import re
 from datetime import datetime
+from uuid import UUID
+
+import boto3
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 _conn = None
+logger = logging.getLogger(__name__)
+
 
 def _get_conn():
     global _conn
     if _conn is None or _conn.closed:
         secret = json.loads(
-            boto3.client("secretsmanager")
-            .get_secret_value(SecretId=os.environ["DB_SECRET_ARN"])["SecretString"]
+            boto3.client("secretsmanager").get_secret_value(
+                SecretId=os.environ["DB_SECRET_ARN"]
+            )["SecretString"]
         )
         _conn = psycopg2.connect(
             host=os.environ["DB_HOST"],
@@ -20,104 +35,406 @@ def _get_conn():
         )
     return _conn
 
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        self.status = status
+        self.message = message
+
+
 def response(status_code, data):
     return {
         "statusCode": status_code,
         "headers": {
             "Content-Type": "application/json",
             "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
         },
-        "body": json.dumps(data),
+        "body": json.dumps(data, default=_json_value),
     }
 
-def get_meetings(event):
-    claims = event.get("requestContext", {}).get("authorizer", {}).get("claims", {})
 
-    # Cognito user subject
-    user_subject = claims.get("sub")
+def _json_value(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    raise TypeError(f"Unsupported response type: {type(value).__name__}")
 
-    if not user_subject:
-        return response(401, {"message": "Sign in required."})
 
-    with _get_conn() as connection:
-        with connection.cursor() as cur:
-            # Temporary showcase query: all signed-in users can see all meetings.
-            cur.execute("""
-                SELECT id, title, starts_at, ends_at
-                FROM meetings
-                ORDER BY starts_at DESC
-            """)
+def _identity(event):
+    # Never decode or trust a caller-supplied JWT/header/body here. The configured
+    # REST API authorizer validates the ID token before invoking this Lambda.
+    claims = (event.get("requestContext") or {}).get("authorizer") or {}
+    claims = claims.get("claims") or {}
+    if not isinstance(claims, dict):
+        raise ApiError(401, "Sign in required.")
+    subject, email = claims.get("sub"), claims.get("email")
+    if not isinstance(subject, str) or not subject.strip():
+        raise ApiError(401, "Sign in required.")
+    if not isinstance(email, str) or not email.strip():
+        raise ApiError(401, "Your account is missing an email address. Sign in again.")
+    name = claims.get("name")
+    return (
+        subject,
+        name.strip() if isinstance(name, str) and name.strip() else email,
+        email,
+    )
 
-            meetings = [
-                {
-                    "id": str(row[0]),
-                    "title": row[1],
-                    "startsAt": row[2].isoformat(),
-                    "endsAt": row[3].isoformat() if row[3] else None,
-                }
-                for row in cur.fetchall()
-            ]
 
-    return response(200, {"meetings": meetings})
+PROFILE_COLUMNS = '''id, display_name AS "displayName", email,
+    user_type AS "userType", notification_email AS "notificationEmail",
+    notifications_enabled AS "notificationsEnabled"'''
+MEETING_COLUMNS = """m.id, m.owner_id AS "ownerId", m.title, m.description,
+    m.agenda, m.notes, m.starts_at AS "startsAt", m.ends_at AS "endsAt", m.status"""
+ACTION_COLUMNS = '''a.id, a.meeting_id AS "meetingId", a.assignee_id AS "assigneeId",
+    a.description, a.due_at AS "dueAt", a.status, a.progress_notes AS "progressNotes",
+    a.completed_at AS "completedAt"'''
 
-def create_meeting(event):
-    claims = event.get("requestContext", {}).get("authorizer", {}).get("claims", {})
-    user_subject = claims.get("sub")
-    email = claims.get("email")
 
-    if not user_subject or not email:
-        return response(401, {"message": "Sign in required."})
+def _profile(cur, identity):
+    # Match on immutable Cognito subject, never email. Existing seeded IDs and
+    # relationships survive when the seed contains the real Cognito subject.
+    cur.execute(
+        f"""INSERT INTO users (cognito_sub, display_name, email)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (cognito_sub) DO UPDATE SET
+                display_name = EXCLUDED.display_name, email = EXCLUDED.email
+            RETURNING {PROFILE_COLUMNS}""",
+        identity,
+    )
+    return dict(cur.fetchone())
 
-    display_name = claims.get("name") or email
-    data = json.loads(event["body"])
 
-    with _get_conn() as connection:
-        with connection.cursor() as cur:
-            # Create the profile on first use; keep its ID on later requests, thankfully database already had place for this
-            cur.execute("""
-                INSERT INTO users (cognito_sub, display_name, email)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (cognito_sub)
-                DO UPDATE SET
-                    display_name = EXCLUDED.display_name,
-                    email = EXCLUDED.email
-                RETURNING id
-            """, (user_subject, display_name, email))
-            owner_id = cur.fetchone()[0]
+def _body(event, allowed):
+    raw = event.get("body") or ""
+    try:
+        if event.get("isBase64Encoded"):
+            raw = base64.b64decode(raw, validate=True).decode("utf-8")
+        data = json.loads(raw)
+    except (ValueError, TypeError, UnicodeError, binascii.Error):
+        raise ApiError(400, "Send a valid JSON object.") from None
+    if not isinstance(data, dict):
+        raise ApiError(400, "Send a valid JSON object.")
+    if set(data) - set(allowed):
+        raise ApiError(400, "This request contains fields that cannot be changed.")
+    return data
 
-            cur.execute("""
-                INSERT INTO meetings (owner_id, title, starts_at, ends_at)
-                VALUES (%s, %s, %s, %s)
-                RETURNING id, title, starts_at, ends_at
-            """, (
-                owner_id,
-                data["title"],
-                data["startsAt"],
-                data.get("endsAt"),
-            ))
-            meeting = cur.fetchone()
 
-            cur.execute("""
-                INSERT INTO meeting_participants (meeting_id, user_id)
-                VALUES (%s, %s)
-            """, (meeting[0], owner_id))
+def _uuid(value):
+    try:
+        return str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise ApiError(400, "Choose a valid record ID.") from None
 
-    return response(201, {
-        "meeting": {
-            "id": str(meeting[0]),
-            "title": meeting[1],
-            "startsAt": meeting[2].isoformat(),
-            "endsAt": meeting[3].isoformat() if meeting[3] else None,
-        }
-    })
 
+def _text(value, label, maximum=20000, required=False):
+    if not isinstance(value, str) or "\x00" in value:
+        raise ApiError(400, f"Enter a valid {label}.")
+    value = value.strip()
+    if (required and not value) or len(value) > maximum:
+        raise ApiError(
+            400,
+            f"Enter a {label} between 1 and {maximum} characters."
+            if required
+            else f"Keep {label} within {maximum} characters.",
+        )
+    return value
+
+
+def _timestamp(value, label):
+    try:
+        # Local test commands also support Python 3.9, which cannot parse Z.
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ValueError()
+        return timestamp
+    except (ValueError, TypeError, AttributeError):
+        raise ApiError(
+            400, f"Choose a valid {label}, including its timezone."
+        ) from None
+
+
+def _meeting(cur, meeting_id, user_id, owner_only=False, lock=False):
+    cur.execute(
+        f"""SELECT {MEETING_COLUMNS},
+                (m.owner_id = %s) AS "canManage",
+                EXISTS (SELECT 1 FROM meeting_participants p
+                    WHERE p.meeting_id = m.id AND p.user_id = %s) AS member
+            FROM meetings m WHERE m.id = %s {"FOR UPDATE OF m" if lock else ""}""",
+        (user_id, user_id, _uuid(meeting_id)),
+    )
+    meeting = cur.fetchone()
+    if not meeting or not (meeting["canManage"] or meeting["member"]):
+        raise ApiError(404, "Meeting not found or you don't have access.")
+    if owner_only and not meeting["canManage"]:
+        raise ApiError(403, "Only this meeting's owner can make that change.")
+    meeting = dict(meeting)
+    meeting.pop("member")
+    return meeting
+
+
+def _update_profile(cur, event, profile):
+    data = _body(event, {"notificationEmail", "notificationsEnabled"})
+    email = data.get("notificationEmail", profile["notificationEmail"])
+    enabled = data.get("notificationsEnabled", profile["notificationsEnabled"])
+    if type(enabled) is not bool:
+        raise ApiError(400, "Choose whether notifications are enabled.")
+    if email is not None:
+        email = _text(email, "notification email", maximum=254) or None
+    if email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise ApiError(400, "Enter a valid notification email address.")
+    if enabled and not email:
+        raise ApiError(400, "Add a notification email before enabling reminders.")
+    cur.execute(
+        f"""UPDATE users SET notification_email = %s, notifications_enabled = %s
+            WHERE id = %s RETURNING {PROFILE_COLUMNS}""",
+        (email, enabled, profile["id"]),
+    )
+    return response(200, {"profile": dict(cur.fetchone())})
+
+
+def _create_meeting(cur, event, profile):
+    data = _body(event, {"title", "startsAt", "endsAt"})
+    title = _text(data.get("title"), "meeting title", maximum=200, required=True)
+    starts = _timestamp(data.get("startsAt"), "start time")
+    ends = (
+        _timestamp(data["endsAt"], "end time")
+        if data.get("endsAt") is not None
+        else None
+    )
+    if ends and ends <= starts:
+        raise ApiError(400, "The end time must be after the start time.")
+    cur.execute(
+        '''INSERT INTO meetings AS m (owner_id, title, starts_at, ends_at)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id, owner_id AS "ownerId", title, starts_at AS "startsAt", ends_at AS "endsAt"''',
+        (profile["id"], title, starts, ends),
+    )
+    meeting = dict(cur.fetchone())
+    cur.execute(
+        "INSERT INTO meeting_participants (meeting_id, user_id) VALUES (%s, %s)",
+        (meeting["id"], profile["id"]),
+    )
+    # Account type describes participation in the app; privileges are always
+    # checked against meetings.owner_id, never this label.
+    cur.execute(
+        "UPDATE users SET user_type = 'meeting_owner' WHERE id = %s", (profile["id"],)
+    )
+    return response(201, {"meeting": meeting})
+
+
+def _meeting_details(cur, meeting, user_id):
+    cur.execute(
+        """SELECT u.id, u.display_name AS "displayName", (u.id = %s) AS "isOwner"
+            FROM meeting_participants p JOIN users u ON u.id = p.user_id
+            WHERE p.meeting_id = %s ORDER BY u.display_name, u.id""",
+        (meeting["ownerId"], meeting["id"]),
+    )
+    meeting["participants"] = [dict(row) for row in cur.fetchall()]
+    cur.execute(
+        """SELECT d.id, d.description, d.author_id AS "authorId", u.display_name AS "authorName",
+            d.created_at AS "createdAt" FROM decisions d JOIN users u ON u.id = d.author_id
+            WHERE d.meeting_id = %s ORDER BY d.created_at, d.id""",
+        (meeting["id"],),
+    )
+    meeting["decisions"] = [dict(row) for row in cur.fetchall()]
+    cur.execute(
+        f'SELECT {ACTION_COLUMNS}, (a.assignee_id = %s) AS "canUpdateProgress" FROM action_items a WHERE a.meeting_id = %s ORDER BY a.due_at, a.id',
+        (user_id, meeting["id"]),
+    )
+    meeting["actionItems"] = [dict(row) for row in cur.fetchall()]
+    return response(200, {"meeting": meeting})
+
+
+def _update_meeting(cur, event, meeting):
+    data = _body(
+        event,
+        {"title", "description", "agenda", "notes", "startsAt", "endsAt", "status"},
+    )
+    if not data:
+        raise ApiError(400, "Choose a meeting field to update.")
+    for key in ("title", "description", "agenda", "notes"):
+        if key in data:
+            meeting[key] = _text(
+                data[key],
+                key,
+                maximum=200 if key == "title" else 20000,
+                required=key == "title",
+            )
+    for key in ("startsAt", "endsAt"):
+        if key in data:
+            meeting[key] = (
+                None
+                if key == "endsAt" and data[key] is None
+                else _timestamp(data[key], key)
+            )
+    if meeting["endsAt"] and meeting["endsAt"] <= meeting["startsAt"]:
+        raise ApiError(400, "The end time must be after the start time.")
+    if "status" in data:
+        if data["status"] not in ("scheduled", "completed", "cancelled"):
+            raise ApiError(400, "Choose a valid meeting status.")
+        meeting["status"] = data["status"]
+    cur.execute(
+        """UPDATE meetings SET title=%s, description=%s, agenda=%s, notes=%s,
+            starts_at=%s, ends_at=%s, status=%s WHERE id=%s""",
+        tuple(
+            meeting[key]
+            for key in (
+                "title",
+                "description",
+                "agenda",
+                "notes",
+                "startsAt",
+                "endsAt",
+                "status",
+                "id",
+            )
+        ),
+    )
+    return response(200, {"meeting": meeting})
+
+
+def _participants(cur, event, method, meeting, user_id=None):
+    if method == "POST":
+        data = _body(event, {"userId"})
+        user_id = _uuid(data.get("userId"))
+        cur.execute("SELECT id FROM users WHERE id = %s", (user_id,))
+        if not cur.fetchone():
+            raise ApiError(400, "Choose an existing application user.")
+        cur.execute(
+            "INSERT INTO meeting_participants (meeting_id, user_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            (meeting["id"], user_id),
+        )
+    else:
+        user_id = _uuid(user_id)
+        if user_id == str(meeting["ownerId"]):
+            raise ApiError(400, "The meeting owner must remain a participant.")
+        cur.execute(
+            "DELETE FROM meeting_participants WHERE meeting_id = %s AND user_id = %s",
+            (meeting["id"], user_id),
+        )
+    return response(200, {"message": "Participants updated."})
+
+
+def _update_action(cur, event, item_id, profile):
+    cur.execute(
+        f"""SELECT {ACTION_COLUMNS}, m.owner_id AS "ownerId"
+            FROM action_items a JOIN meetings m ON m.id = a.meeting_id
+            WHERE a.id = %s FOR UPDATE OF a""",
+        (_uuid(item_id),),
+    )
+    item = cur.fetchone()
+    if not item or profile["id"] not in (item["assigneeId"], item["ownerId"]):
+        raise ApiError(404, "Action item not found or you don't have access.")
+    if profile["id"] != item["assigneeId"]:
+        raise ApiError(403, "Only the assignee can update this item's progress.")
+    data = _body(event, {"status", "progressNotes"})
+    if not data:
+        raise ApiError(400, "Choose a status or add progress notes.")
+    status = data.get("status", item["status"])
+    if status not in ("open", "in_progress", "completed"):
+        raise ApiError(400, "Choose open, in progress, or completed.")
+    if item["status"] == "cancelled":
+        raise ApiError(409, "This action item has been cancelled.")
+    notes = _text(data.get("progressNotes", item["progressNotes"]), "progress notes")
+    cur.execute(
+        f"""UPDATE action_items AS a SET status=%s, progress_notes=%s,
+            completed_at=CASE WHEN %s = 'completed'
+                THEN COALESCE(completed_at, GREATEST(now(), created_at)) ELSE NULL END
+            WHERE a.id=%s RETURNING {ACTION_COLUMNS}""",
+        (status, notes, status, item["id"]),
+    )
+    return response(200, {"actionItem": dict(cur.fetchone())})
+
+
+def _dispatch(cur, event, method, path, profile):
+    user_id = profile["id"]
+    if path == "/profile":
+        if method == "GET":
+            return response(200, {"profile": profile})
+        if method == "PATCH":
+            return _update_profile(cur, event, profile)
+    elif path == "/users" and method == "GET":
+        # Only public display names/IDs for the participant picker; no email,
+        # notification preferences, Cognito subjects or account types.
+        cur.execute(
+            'SELECT id, display_name AS "displayName" FROM users ORDER BY display_name, id'
+        )
+        return response(200, {"users": [dict(row) for row in cur.fetchall()]})
+    elif path == "/meetings":
+        if method == "POST":
+            return _create_meeting(cur, event, profile)
+        if method == "GET":
+            cur.execute(
+                """SELECT m.id, m.title, m.starts_at AS "startsAt", m.ends_at AS "endsAt",
+                    m.owner_id AS "ownerId", (m.owner_id = %s) AS "canManage"
+                    FROM meetings m WHERE m.owner_id = %s OR EXISTS (
+                        SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.user_id = %s)
+                    ORDER BY m.starts_at DESC, m.id""",
+                (user_id, user_id, user_id),
+            )
+            return response(200, {"meetings": [dict(row) for row in cur.fetchall()]})
+    elif path == "/action-items" and method == "GET":
+        cur.execute(
+            f"""SELECT {ACTION_COLUMNS}, (a.assignee_id = %s) AS "canUpdateProgress"
+                FROM action_items a JOIN meetings m ON m.id = a.meeting_id
+                WHERE a.assignee_id = %s OR m.owner_id = %s ORDER BY a.due_at, a.id""",
+            (user_id, user_id, user_id),
+        )
+        return response(200, {"actionItems": [dict(row) for row in cur.fetchall()]})
+    elif (match := re.fullmatch(r"/action-items/([^/]+)", path)) and method == "PATCH":
+        return _update_action(cur, event, match[1], profile)
+    elif match := re.fullmatch(
+        r"/meetings/([^/]+)(?:/participants(?:/([^/]+))?)?", path
+    ):
+        parts = path.split("/")
+        if len(parts) == 3 and method in ("GET", "PATCH"):
+            meeting = _meeting(
+                cur,
+                match[1],
+                user_id,
+                owner_only=method == "PATCH",
+                lock=method == "PATCH",
+            )
+            return (
+                _meeting_details(cur, meeting, user_id)
+                if method == "GET"
+                else _update_meeting(cur, event, meeting)
+            )
+        if (len(parts) == 4 and method == "POST") or (
+            len(parts) == 5 and method == "DELETE"
+        ):
+            meeting = _meeting(cur, match[1], user_id, owner_only=True, lock=True)
+            return _participants(cur, event, method, meeting, match[2])
+    raise ApiError(404, "Endpoint not found.")
 
 
 def lambda_handler(event, context):
-    if event["httpMethod"] == "POST":
-        return create_meeting(event)
-
-    if event.get("httpMethod") == "GET":
-        return get_meetings(event)
-
-    return response(405, {"message": "Method not allowed"})
+    try:
+        identity = _identity(event)
+        method = event.get("httpMethod", "")
+        # resource/pathParameters exclude API Gateway's deployment-stage prefix.
+        path = event.get("resource") or event.get("path", "")
+        for name, value in (event.get("pathParameters") or {}).items():
+            path = path.replace("{" + name + "}", value)
+        path = path.rstrip("/")
+        with (
+            _get_conn() as connection,
+            connection.cursor(cursor_factory=RealDictCursor) as cur,
+        ):
+            profile = _profile(cur, identity)
+            return _dispatch(cur, event, method, path, profile)
+    except ApiError as error:
+        return response(error.status, {"message": error.message})
+    except Exception as error:  # noqa: BLE001 - Sanitize errors at the API boundary.
+        # Never log request payloads, JWTs, connection strings or database errors
+        # containing user values. Failed transactions are rolled back by psycopg2.
+        logger.error(
+            "Application request failed (%s)",
+            type(error).__name__,
+            extra={"request_id": getattr(context, "aws_request_id", None)},
+        )
+        return response(
+            500, {"message": "We couldn't complete that request. Please try again."}
+        )

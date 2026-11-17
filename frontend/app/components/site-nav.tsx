@@ -10,6 +10,7 @@ const links = [
   { href: "/", label: "Home" },
   { href: "/meetings/", label: "Meetings" },
   { href: "/action-items/", label: "Action items" },
+  { href: "/profile/", label: "Profile" },
 ];
 
 export function SiteNav() {
@@ -41,6 +42,7 @@ export function SiteNav() {
     try {
       await signOut();
       setSignedIn(false);
+      window.dispatchEvent(new Event("auth-change"));
       router.push("/");
     } finally {
       setPending(false);

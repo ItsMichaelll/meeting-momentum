@@ -1,0 +1,480 @@
+"""API authorization against a disposable PostgreSQL schema, never AWS.
+
+Run with MM_RUN_DATABASE_TESTS=true and standard PGHOST/PGPORT/PGUSER/
+PGPASSWORD/PGDATABASE settings. The fixture schema is removed after the suite.
+"""
+
+import base64
+import importlib.util
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+BACKEND = Path(__file__).resolve().parents[1]
+RUN_DATABASE = os.environ.get("MM_RUN_DATABASE_TESTS") == "true"
+OWNER = "11111111-1111-4111-8111-111111111111"
+MEMBER = "22222222-2222-4222-8222-222222222222"
+OUTSIDER = "33333333-3333-4333-8333-333333333333"
+OTHER_OWNER = "44444444-4444-4444-8444-444444444444"
+MEETING = "55555555-5555-4555-8555-555555555555"
+OTHER_MEETING = "66666666-6666-4666-8666-666666666666"
+ITEM = "77777777-7777-4777-8777-777777777777"
+
+
+def event(method, path, subject="owner", body=None):
+    result = {
+        "httpMethod": method,
+        "resource": path,
+        "requestContext": {
+            "authorizer": {
+                "claims": {
+                    "sub": subject,
+                    "email": subject + "@example.com",
+                    "name": subject.title(),
+                }
+            }
+        },
+    }
+    if body is not None:
+        result["body"] = json.dumps(body)
+    return result
+
+
+@unittest.skipUnless(
+    RUN_DATABASE, "Set MM_RUN_DATABASE_TESTS=true for PostgreSQL API tests"
+)
+class ApiPermissionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import psycopg2
+        from psycopg2 import sql
+
+        # Fail loudly, not skip, when CI requests database testing but setup fails.
+        spec = importlib.util.spec_from_file_location(
+            "permissions_handler", BACKEND / "Handler.py"
+        )
+        cls.handler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.handler)
+        cls.db = psycopg2.connect("")
+        cls.schema = "api_test_" + uuid4().hex
+        cls.db.autocommit = True
+        with cls.db.cursor() as cur:
+            cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(cls.schema)))
+            cur.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(cls.schema))
+            )
+            cur.execute((BACKEND / "db/schema.sql").read_text())
+        cls.db.autocommit = False
+
+    @classmethod
+    def tearDownClass(cls):
+        from psycopg2 import sql
+
+        cls.db.rollback()
+        cls.db.autocommit = True
+        with cls.db.cursor() as cur:
+            cur.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(cls.schema))
+            )
+        cls.db.close()
+
+    def setUp(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute("TRUNCATE users CASCADE")
+            for user_id, subject, role in [
+                (OWNER, "owner", "meeting_owner"),
+                (MEMBER, "member", "team_member"),
+                (OUTSIDER, "outsider", "team_member"),
+                (OTHER_OWNER, "other-owner", "meeting_owner"),
+            ]:
+                cur.execute(
+                    "INSERT INTO users(id, cognito_sub, display_name, email, user_type) VALUES (%s,%s,%s,%s,%s)",
+                    (
+                        user_id,
+                        subject,
+                        subject.title(),
+                        subject + "@example.com",
+                        role,
+                    ),
+                )
+            for meeting_id, owner, title in [
+                (MEETING, OWNER, "Our meeting"),
+                (OTHER_MEETING, OTHER_OWNER, "Private meeting"),
+            ]:
+                cur.execute(
+                    "INSERT INTO meetings(id,owner_id,title,starts_at,ends_at) VALUES(%s,%s,%s,now(),now()+interval '1 hour')",
+                    (meeting_id, owner, title),
+                )
+            # Owner access must work even if an old record lacks owner membership.
+            cur.execute(
+                "INSERT INTO meeting_participants(meeting_id,user_id) VALUES(%s,%s)",
+                (MEETING, MEMBER),
+            )
+            cur.execute(
+                "INSERT INTO action_items(id,meeting_id,created_by,assignee_id,description,due_at) VALUES(%s,%s,%s,%s,'Assigned work',now()+interval '1 day')",
+                (ITEM, MEETING, OWNER, MEMBER),
+            )
+        self.connection_patch = patch.object(
+            self.handler, "_get_conn", return_value=self.db
+        )
+        self.connection_patch.start()
+        self.addCleanup(self.connection_patch.stop)
+
+    def call(self, method, path, subject="owner", body=None):
+        result = self.handler.lambda_handler(event(method, path, subject, body), None)
+        return result["statusCode"], json.loads(result["body"])
+
+    def scalar(self, query, params=()):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(query, params)
+            return cur.fetchone()[0]
+
+    def test_new_account_gets_one_profile_without_manual_inserts(self):
+        status, first = self.call("GET", "/profile", "new-user")
+        self.assertEqual(status, 200)
+        self.assertEqual(first["profile"]["userType"], "team_member")
+        status, second = self.call("GET", "/profile", "new-user")
+        self.assertEqual(first["profile"]["id"], second["profile"]["id"])
+        self.assertEqual(
+            self.scalar("SELECT count(*) FROM users WHERE cognito_sub='new-user'"), 1
+        )
+
+    def test_matching_seed_subject_keeps_id_membership_and_user_type(self):
+        status, data = self.call("GET", "/profile")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["profile"]["id"], OWNER)
+        self.assertEqual(data["profile"]["userType"], "meeting_owner")
+        self.assertEqual(
+            self.scalar("SELECT count(*) FROM meetings WHERE owner_id=%s", (OWNER,)), 1
+        )
+
+    def test_same_email_does_not_claim_a_seeded_identity(self):
+        request = event("GET", "/profile", "different-subject")
+        request["requestContext"]["authorizer"]["claims"]["email"] = "owner@example.com"
+        result = self.handler.lambda_handler(request, None)
+        self.assertEqual(result["statusCode"], 200)
+        self.assertNotEqual(json.loads(result["body"])["profile"]["id"], OWNER)
+
+    def test_profile_preferences_persist_without_changing_type(self):
+        status, data = self.call(
+            "PATCH",
+            "/profile",
+            "member",
+            {
+                "notificationEmail": "reminders@example.com",
+                "notificationsEnabled": True,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["profile"]["userType"], "team_member")
+        _, loaded = self.call("GET", "/profile", "member")
+        self.assertEqual(
+            loaded["profile"]["notificationEmail"], "reminders@example.com"
+        )
+        self.assertTrue(loaded["profile"]["notificationsEnabled"])
+
+    def test_profile_update_cannot_promote_or_target_another_user(self):
+        for field in ["userType", "user_type", "id", "userId", "cognito_sub", "email"]:
+            with self.subTest(field=field):
+                self.assertEqual(
+                    self.call("PATCH", "/profile", "member", {field: OWNER})[0], 400
+                )
+        self.assertEqual(
+            self.scalar("SELECT user_type FROM users WHERE id=%s", (MEMBER,)),
+            "team_member",
+        )
+        self.assertEqual(
+            self.call(
+                "PATCH", "/profile/" + OWNER, "member", {"notificationsEnabled": False}
+            )[0],
+            404,
+        )
+
+    def test_invalid_notification_preferences_do_not_save(self):
+        for body in [
+            {"notificationEmail": "bad", "notificationsEnabled": True},
+            {"notificationsEnabled": "false"},
+            {"notificationEmail": None, "notificationsEnabled": True},
+            {"notificationEmail": 42},
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(self.call("PATCH", "/profile", "member", body)[0], 400)
+        self.assertIsNone(
+            self.scalar("SELECT notification_email FROM users WHERE id=%s", (MEMBER,))
+        )
+
+    def test_all_protected_routes_reject_missing_authorizer_even_with_fake_header(self):
+        for method, path in [
+            ("GET", "/profile"),
+            ("PATCH", "/profile"),
+            ("GET", "/users"),
+            ("GET", "/meetings"),
+            ("POST", "/meetings"),
+            ("GET", "/meetings/" + MEETING),
+            ("PATCH", "/meetings/" + MEETING),
+            ("POST", f"/meetings/{MEETING}/participants"),
+            ("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}"),
+            ("GET", "/action-items"),
+            ("PATCH", "/action-items/" + ITEM),
+        ]:
+            with self.subTest(method=method, path=path):
+                request = event(method, path)
+                request["requestContext"] = {}
+                request["headers"] = {"X-Auth-Token": "forged-token"}
+                result = self.handler.lambda_handler(request, None)
+                self.assertEqual(result["statusCode"], 401)
+
+    def test_malformed_authorizer_claims_fail_closed(self):
+        for claims in [
+            {},
+            {"sub": ""},
+            {"sub": "owner"},
+            {"sub": 42, "email": "owner@example.com"},
+        ]:
+            request = event("GET", "/meetings")
+            request["requestContext"]["authorizer"]["claims"] = claims
+            self.assertEqual(
+                self.handler.lambda_handler(request, None)["statusCode"], 401
+            )
+
+    def test_owner_and_participant_see_only_their_meetings(self):
+        for subject in ["owner", "member"]:
+            status, data = self.call("GET", "/meetings", subject)
+            self.assertEqual(status, 200)
+            self.assertEqual([m["id"] for m in data["meetings"]], [MEETING])
+        self.assertEqual(self.call("GET", "/meetings", "outsider")[1]["meetings"], [])
+        self.assertEqual(
+            self.call("GET", "/meetings", "other-owner")[1]["meetings"][0]["id"],
+            OTHER_MEETING,
+        )
+
+    def test_detail_permissions_are_specific_to_the_meeting(self):
+        for subject in ["owner", "member"]:
+            status, data = self.call("GET", "/meetings/" + MEETING, subject)
+            self.assertEqual(status, 200)
+            self.assertEqual(data["meeting"]["canManage"], subject == "owner")
+            self.assertEqual(data["meeting"]["participants"][0]["id"], MEMBER)
+        for subject in ["outsider", "other-owner"]:
+            self.assertEqual(self.call("GET", "/meetings/" + MEETING, subject)[0], 404)
+
+    def test_any_signed_in_user_can_create_their_own_meeting(self):
+        status, data = self.call(
+            "POST",
+            "/meetings",
+            "member",
+            {
+                "title": " New meeting ",
+                "startsAt": "2026-12-01T10:00:00Z",
+                "endsAt": None,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(data["meeting"]["ownerId"], MEMBER)
+        self.assertEqual(data["meeting"]["title"], "New meeting")
+        self.assertEqual(
+            self.scalar(
+                "SELECT count(*) FROM meeting_participants WHERE meeting_id=%s AND user_id=%s",
+                (data["meeting"]["id"], MEMBER),
+            ),
+            1,
+        )
+        self.assertEqual(
+            self.scalar("SELECT user_type FROM users WHERE id=%s", (MEMBER,)),
+            "meeting_owner",
+        )
+        # Owning a new meeting never grants control over an existing one.
+        self.assertEqual(
+            self.call("PATCH", "/meetings/" + MEETING, "member", {"title": "Stolen"})[
+                0
+            ],
+            403,
+        )
+
+    def test_forged_owner_is_rejected(self):
+        body = {"title": "Test", "startsAt": "2026-12-01T10:00:00Z", "ownerId": OWNER}
+        self.assertEqual(self.call("POST", "/meetings", "outsider", body)[0], 400)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+
+    def test_meeting_creation_validates_input_and_rolls_back_profile(self):
+        for body in [
+            {"title": " ", "startsAt": "2026-12-01T10:00:00Z"},
+            {"title": "Test", "startsAt": "2026-12-01T10:00:00"},
+            {"title": "Test", "startsAt": "invalid"},
+            {
+                "title": "Test",
+                "startsAt": "2026-12-01T10:00:00Z",
+                "endsAt": "2026-12-01T09:00:00Z",
+            },
+            {"title": "Test", "startsAt": "2026-12-01T10:00:00Z", "endsAt": ""},
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(
+                    self.call("POST", "/meetings", "new-user", body)[0], 400
+                )
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+        self.assertEqual(
+            self.scalar("SELECT count(*) FROM users WHERE cognito_sub='new-user'"), 0
+        )
+
+    def test_only_meeting_owner_can_edit_owner_controlled_fields(self):
+        for subject, expected in [
+            ("member", 403),
+            ("outsider", 404),
+            ("other-owner", 404),
+        ]:
+            self.assertEqual(
+                self.call(
+                    "PATCH", "/meetings/" + MEETING, subject, {"title": "Unauthorized"}
+                )[0],
+                expected,
+            )
+        self.assertEqual(
+            self.call(
+                "PATCH",
+                "/meetings/" + MEETING,
+                "owner",
+                {"title": "Updated", "notes": "Saved notes"},
+            )[0],
+            200,
+        )
+        _, data = self.call("GET", "/meetings/" + MEETING, "member")
+        self.assertEqual(data["meeting"]["notes"], "Saved notes")
+
+    def test_meeting_edits_reject_ownership_changes_and_invalid_times(self):
+        for body in [
+            {"ownerId": OUTSIDER},
+            {"status": "bogus"},
+            {"title": ""},
+            {"endsAt": "2020-01-01T00:00:00Z"},
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(
+                    self.call("PATCH", "/meetings/" + MEETING, "owner", body)[0], 400
+                )
+        self.assertEqual(
+            self.scalar("SELECT title FROM meetings WHERE id=%s", (MEETING,)),
+            "Our meeting",
+        )
+
+    def test_only_owner_can_manage_participants(self):
+        path = f"/meetings/{MEETING}/participants"
+        for subject, expected in [
+            ("member", 403),
+            ("outsider", 404),
+            ("other-owner", 404),
+        ]:
+            self.assertEqual(
+                self.call("POST", path, subject, {"userId": OUTSIDER})[0], expected
+            )
+            self.assertEqual(
+                self.call("DELETE", path + "/" + MEMBER, subject)[0], expected
+            )
+        self.assertEqual(self.call("POST", path, "owner", {"userId": OUTSIDER})[0], 200)
+        self.assertEqual(self.call("POST", path, "owner", {"userId": OUTSIDER})[0], 200)
+        self.assertEqual(
+            self.scalar(
+                "SELECT count(*) FROM meeting_participants WHERE meeting_id=%s AND user_id=%s",
+                (MEETING, OUTSIDER),
+            ),
+            1,
+        )
+        self.assertEqual(self.call("GET", "/meetings/" + MEETING, "outsider")[0], 200)
+        self.assertEqual(self.call("DELETE", path + "/" + OUTSIDER)[0], 200)
+        self.assertEqual(self.call("GET", "/meetings/" + MEETING, "outsider")[0], 404)
+
+    def test_owner_cannot_be_removed_or_unknown_participant_added(self):
+        path = f"/meetings/{MEETING}/participants"
+        self.assertEqual(self.call("DELETE", path + "/" + OWNER)[0], 400)
+        self.assertEqual(self.call("POST", path, body={"userId": str(uuid4())})[0], 400)
+
+    def test_action_items_are_visible_only_to_owner_and_assignee(self):
+        for subject in ["owner", "member"]:
+            status, data = self.call("GET", "/action-items", subject)
+            self.assertEqual(status, 200)
+            self.assertEqual([i["id"] for i in data["actionItems"]], [ITEM])
+        for subject in ["outsider", "other-owner"]:
+            self.assertEqual(
+                self.call("GET", "/action-items", subject)[1]["actionItems"], []
+            )
+
+    def test_assignee_can_complete_and_reopen_item_without_losing_notes(self):
+        path = "/action-items/" + ITEM
+        status, data = self.call(
+            "PATCH",
+            path,
+            "member",
+            {"status": "completed", "progressNotes": "Finished"},
+        )
+        self.assertEqual(status, 200)
+        completed = data["actionItem"]["completedAt"]
+        self.assertIsNotNone(completed)
+        _, repeated = self.call("PATCH", path, "member", {"status": "completed"})
+        self.assertEqual(repeated["actionItem"]["completedAt"], completed)
+        _, reopened = self.call("PATCH", path, "member", {"status": "in_progress"})
+        self.assertIsNone(reopened["actionItem"]["completedAt"])
+        self.assertEqual(reopened["actionItem"]["progressNotes"], "Finished")
+
+    def test_non_assignees_and_field_spoofing_cannot_update_progress(self):
+        path = "/action-items/" + ITEM
+        for subject, expected in [
+            ("owner", 403),
+            ("outsider", 404),
+            ("other-owner", 404),
+        ]:
+            self.assertEqual(
+                self.call("PATCH", path, subject, {"status": "completed"})[0], expected
+            )
+        for body in [
+            {"assigneeId": OUTSIDER},
+            {"completedAt": "2026-01-01"},
+            {"description": "Changed"},
+            {"status": "cancelled"},
+        ]:
+            self.assertEqual(self.call("PATCH", path, "member", body)[0], 400)
+        self.assertEqual(
+            self.scalar("SELECT status FROM action_items WHERE id=%s", (ITEM,)), "open"
+        )
+
+    def test_directory_only_exposes_display_names_and_ids(self):
+        status, data = self.call("GET", "/users")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["users"])
+        self.assertEqual(set(data["users"][0]), {"id", "displayName"})
+
+    def test_invalid_json_and_ids_have_readable_errors(self):
+        for body in ["{", "null", "[]", '"text"']:
+            request = event("PATCH", "/profile")
+            request["body"] = body
+            self.assertEqual(
+                self.handler.lambda_handler(request, None)["statusCode"], 400
+            )
+        self.assertEqual(self.call("GET", "/meetings/not-a-uuid")[0], 400)
+        self.assertEqual(self.call("GET", "/meetings/" + str(uuid4()))[0], 404)
+
+    def test_base64_body_and_gateway_stage_path_parameters(self):
+        request = event("PATCH", "/profile", "member")
+        request["body"] = base64.b64encode(b'{"notificationsEnabled":false}').decode()
+        request["isBase64Encoded"] = True
+        self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 200)
+        request = event("GET", "/meetings/{meetingId}", "member")
+        request["path"] = "/prod/meetings/" + MEETING
+        request["pathParameters"] = {"meetingId": MEETING}
+        self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 200)
+
+    def test_database_failure_is_sanitized_and_following_requests_work(self):
+        with patch.object(
+            self.handler,
+            "_dispatch",
+            side_effect=RuntimeError("secret-database-detail"),
+        ):
+            status, data = self.call("GET", "/profile")
+        self.assertEqual(status, 500)
+        self.assertNotIn("secret", json.dumps(data))
+        self.assertEqual(self.call("GET", "/profile")[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

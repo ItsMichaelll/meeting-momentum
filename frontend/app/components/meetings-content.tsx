@@ -225,7 +225,7 @@ export function MeetingsContent() {
           aria-busy={loading}
         >
           <div className="meetings-list-heading">
-            <h2 id="meeting-list-title">All meetings</h2>
+            <h2 id="meeting-list-title">Your meetings</h2>
             {!loading && !error && (
               <span className="meeting-count">{meetings.length}</span>
             )}

@@ -6,6 +6,21 @@ terraform {
   }
 }
 
+locals {
+  # Every application method uses the same Cognito authorizer. OPTIONS remains
+  # public so browsers can complete CORS preflight before sending an ID token.
+  routes = {
+    (var.rest_api_path)                                      = ["get", "post"]
+    "${var.rest_api_path}/{meetingId}"                       = ["get", "patch"]
+    "${var.rest_api_path}/{meetingId}/participants"          = ["post"]
+    "${var.rest_api_path}/{meetingId}/participants/{userId}" = ["delete"]
+    "/profile"                                               = ["get", "patch"]
+    "/users"                                                 = ["get"]
+    "/action-items"                                          = ["get"]
+    "/action-items/{itemId}"                                 = ["patch"]
+  }
+}
+
 resource "aws_api_gateway_rest_api" "this" {
   body = jsonencode({
     openapi = "3.0.1"
@@ -40,53 +55,59 @@ resource "aws_api_gateway_rest_api" "this" {
       }
     }
     paths = {
-      (var.rest_api_path) = {
-        get = {
-          security = [{ Cognito = [] }]
-          x-amazon-apigateway-integration = {
-            httpMethod = "POST"
-            type       = "aws_proxy"
-            uri        = var.integration_uri
+      for path, methods in local.routes : path => merge(
+        {
+          parameters = [
+            for name in regexall("\\{([^}]+)\\}", path) : {
+              name     = name[0]
+              in       = "path"
+              required = true
+              schema   = { type = "string" }
+            }
+          ]
+        },
+        {
+          for method in methods : method => {
+            security  = [{ Cognito = [] }]
+            responses = { "200" = { description = "Application response" } }
+            x-amazon-apigateway-integration = {
+              httpMethod = "POST"
+              type       = "aws_proxy"
+              uri        = var.integration_uri
+            }
           }
-        }
-        # this tells api gateway how to call the lambda function for post, same concept as above for get
-        post = {
-          security = [{ Cognito = [] }]
-          x-amazon-apigateway-integration = {
-            httpMethod = "POST"
-            type       = "aws_proxy"
-            uri        = var.integration_uri
-          }
-        }
-        options = {
-          responses = {
-            "200" = {
-              description = "CORS preflight"
-              headers = {
-                "Access-Control-Allow-Origin"  = { schema = { type = "string" } }
-                "Access-Control-Allow-Headers" = { schema = { type = "string" } }
-                "Access-Control-Allow-Methods" = { schema = { type = "string" } }
+        },
+        {
+          options = {
+            responses = {
+              "200" = {
+                description = "CORS preflight"
+                headers = {
+                  "Access-Control-Allow-Origin"  = { schema = { type = "string" } }
+                  "Access-Control-Allow-Headers" = { schema = { type = "string" } }
+                  "Access-Control-Allow-Methods" = { schema = { type = "string" } }
+                }
               }
             }
-          }
-          x-amazon-apigateway-integration = {
-            type = "mock"
-            requestTemplates = {
-              "application/json" = "{\"statusCode\": 200}"
-            }
-            responses = {
-              default = {
-                statusCode = "200"
-                responseParameters = {
-                  "method.response.header.Access-Control-Allow-Origin"  = "'*'"
-                  "method.response.header.Access-Control-Allow-Headers" = "'X-Auth-Token,Content-Type'"
-                  "method.response.header.Access-Control-Allow-Methods" = "'GET,POST,OPTIONS'"
+            x-amazon-apigateway-integration = {
+              type = "mock"
+              requestTemplates = {
+                "application/json" = "{\"statusCode\": 200}"
+              }
+              responses = {
+                default = {
+                  statusCode = "200"
+                  responseParameters = {
+                    "method.response.header.Access-Control-Allow-Origin"  = "'*'"
+                    "method.response.header.Access-Control-Allow-Headers" = "'X-Auth-Token,Content-Type'"
+                    "method.response.header.Access-Control-Allow-Methods" = "'GET,POST,PATCH,DELETE,OPTIONS'"
+                  }
                 }
               }
             }
           }
         }
-      }
+      )
     }
   })
   name = var.rest_api_name
@@ -101,18 +122,25 @@ resource "aws_lambda_permission" "api_gateway" {
   action        = "lambda:InvokeFunction"
   function_name = var.lambda_function_name
   principal     = "apigateway.amazonaws.com"
-  source_arn    = "${aws_api_gateway_rest_api.this.execution_arn}/*/GET${var.rest_api_path}"
+  source_arn    = "${aws_api_gateway_rest_api.this.execution_arn}/*/GET/*"
 }
 
-# also need one for post, may need to rename api_gateway to add _get later
 resource "aws_lambda_permission" "api_gateway_post" {
   statement_id  = "AllowRestApiPostInvoke"
   action        = "lambda:InvokeFunction"
   function_name = var.lambda_function_name
   principal     = "apigateway.amazonaws.com"
 
-  # This is what allows POST /meetings
-  source_arn = "${aws_api_gateway_rest_api.this.execution_arn}/*/POST${var.rest_api_path}"
+  source_arn = "${aws_api_gateway_rest_api.this.execution_arn}/*/POST/*"
+}
+
+resource "aws_lambda_permission" "api_gateway_update" {
+  for_each      = toset(["PATCH", "DELETE"])
+  statement_id  = "AllowRestApi${each.value}Invoke"
+  action        = "lambda:InvokeFunction"
+  function_name = var.lambda_function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.this.execution_arn}/*/${each.value}/*"
 }
 
 resource "aws_api_gateway_deployment" "this" {
