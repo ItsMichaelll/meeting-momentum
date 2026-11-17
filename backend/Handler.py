@@ -194,9 +194,47 @@ def _update_profile(cur, event, profile):
     return response(200, {"profile": dict(cur.fetchone())})
 
 
+def _participant_ids(cur, value, owner_id):
+    if not isinstance(value, list) or len(value) > 200:
+        raise ApiError(400, "Choose up to 200 participants from the user list.")
+    ids = sorted({_uuid(user_id) for user_id in value} | {str(owner_id)})
+    cur.execute("SELECT id FROM users WHERE id = ANY(%s::uuid[])", (ids,))
+    if len(cur.fetchall()) != len(ids):
+        raise ApiError(400, "Choose existing application users as participants.")
+    return ids
+
+
+def _set_participants(cur, meeting_id, participant_ids):
+    cur.execute(
+        "DELETE FROM meeting_participants WHERE meeting_id = %s AND NOT (user_id = ANY(%s::uuid[]))",
+        (meeting_id, participant_ids),
+    )
+    cur.execute(
+        """INSERT INTO meeting_participants (meeting_id, user_id)
+            SELECT %s, unnest(%s::uuid[]) ON CONFLICT DO NOTHING""",
+        (meeting_id, participant_ids),
+    )
+
+
 def _create_meeting(cur, event, profile):
-    data = _body(event, {"title", "startsAt", "endsAt"})
+    data = _body(
+        event,
+        {
+            "title",
+            "description",
+            "agenda",
+            "startsAt",
+            "endsAt",
+            "status",
+            "participantIds",
+        },
+    )
     title = _text(data.get("title"), "meeting title", maximum=200, required=True)
+    description = _text(data.get("description", ""), "description")
+    agenda = _text(data.get("agenda", ""), "agenda")
+    status = data.get("status", "scheduled")
+    if status not in ("scheduled", "completed", "cancelled"):
+        raise ApiError(400, "Choose a valid meeting status.")
     starts = _timestamp(data.get("startsAt"), "start time")
     ends = (
         _timestamp(data["endsAt"], "end time")
@@ -205,31 +243,36 @@ def _create_meeting(cur, event, profile):
     )
     if ends and ends <= starts:
         raise ApiError(400, "The end time must be after the start time.")
+    participant_ids = _participant_ids(
+        cur, data.get("participantIds", []), profile["id"]
+    )
     cur.execute(
-        '''INSERT INTO meetings AS m (owner_id, title, starts_at, ends_at)
-            VALUES (%s, %s, %s, %s)
-            RETURNING id, owner_id AS "ownerId", title, starts_at AS "startsAt", ends_at AS "endsAt"''',
-        (profile["id"], title, starts, ends),
+        f"""INSERT INTO meetings AS m (owner_id, title, description, agenda, starts_at, ends_at, status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING {MEETING_COLUMNS}, TRUE AS "canManage"
+            """,
+        (profile["id"], title, description, agenda, starts, ends, status),
     )
     meeting = dict(cur.fetchone())
-    cur.execute(
-        "INSERT INTO meeting_participants (meeting_id, user_id) VALUES (%s, %s)",
-        (meeting["id"], profile["id"]),
-    )
-    # Account type describes participation in the app; privileges are always
-    # checked against meetings.owner_id, never this label.
+    _set_participants(cur, meeting["id"], participant_ids)
+    # This label never grants privileges over someone else's meeting.
     cur.execute(
         "UPDATE users SET user_type = 'meeting_owner' WHERE id = %s", (profile["id"],)
     )
-    return response(201, {"meeting": meeting})
+    details = _meeting_details(cur, meeting, profile["id"])
+    details["statusCode"] = 201
+    return details
 
 
 def _meeting_details(cur, meeting, user_id):
+    cur.execute("SELECT display_name FROM users WHERE id = %s", (meeting["ownerId"],))
+    meeting["ownerName"] = cur.fetchone()["display_name"]
     cur.execute(
         """SELECT u.id, u.display_name AS "displayName", (u.id = %s) AS "isOwner"
-            FROM meeting_participants p JOIN users u ON u.id = p.user_id
-            WHERE p.meeting_id = %s ORDER BY u.display_name, u.id""",
-        (meeting["ownerId"], meeting["id"]),
+            FROM users u WHERE u.id = %s OR EXISTS (
+                SELECT 1 FROM meeting_participants p WHERE p.meeting_id = %s AND p.user_id = u.id)
+            ORDER BY u.display_name, u.id""",
+        (meeting["ownerId"], meeting["ownerId"], meeting["id"]),
     )
     meeting["participants"] = [dict(row) for row in cur.fetchall()]
     cur.execute(
@@ -240,7 +283,7 @@ def _meeting_details(cur, meeting, user_id):
     )
     meeting["decisions"] = [dict(row) for row in cur.fetchall()]
     cur.execute(
-        f'SELECT {ACTION_COLUMNS}, (a.assignee_id = %s) AS "canUpdateProgress" FROM action_items a WHERE a.meeting_id = %s ORDER BY a.due_at, a.id',
+        f'SELECT {ACTION_COLUMNS}, u.display_name AS "assigneeName", (a.assignee_id = %s) AS "canUpdateProgress" FROM action_items a JOIN users u ON u.id = a.assignee_id WHERE a.meeting_id = %s ORDER BY a.due_at, a.id',
         (user_id, meeting["id"]),
     )
     meeting["actionItems"] = [dict(row) for row in cur.fetchall()]
@@ -250,10 +293,24 @@ def _meeting_details(cur, meeting, user_id):
 def _update_meeting(cur, event, meeting):
     data = _body(
         event,
-        {"title", "description", "agenda", "notes", "startsAt", "endsAt", "status"},
+        {
+            "title",
+            "description",
+            "agenda",
+            "notes",
+            "startsAt",
+            "endsAt",
+            "status",
+            "participantIds",
+        },
     )
     if not data:
         raise ApiError(400, "Choose a meeting field to update.")
+    participant_ids = None
+    if "participantIds" in data:
+        participant_ids = _participant_ids(
+            cur, data["participantIds"], meeting["ownerId"]
+        )
     for key in ("title", "description", "agenda", "notes"):
         if key in data:
             meeting[key] = _text(
@@ -292,7 +349,9 @@ def _update_meeting(cur, event, meeting):
             )
         ),
     )
-    return response(200, {"meeting": meeting})
+    if participant_ids is not None:
+        _set_participants(cur, meeting["id"], participant_ids)
+    return _meeting_details(cur, meeting, meeting["ownerId"])
 
 
 def _participants(cur, event, method, meeting, user_id=None):
@@ -361,14 +420,20 @@ def _dispatch(cur, event, method, path, profile):
         cur.execute(
             'SELECT id, display_name AS "displayName" FROM users ORDER BY display_name, id'
         )
-        return response(200, {"users": [dict(row) for row in cur.fetchall()]})
+        return response(
+            200,
+            {
+                "users": [dict(row) for row in cur.fetchall()],
+                "currentUserId": str(user_id),
+            },
+        )
     elif path == "/meetings":
         if method == "POST":
             return _create_meeting(cur, event, profile)
         if method == "GET":
             cur.execute(
                 """SELECT m.id, m.title, m.starts_at AS "startsAt", m.ends_at AS "endsAt",
-                    m.owner_id AS "ownerId", (m.owner_id = %s) AS "canManage"
+                    m.owner_id AS "ownerId", m.status, (m.owner_id = %s) AS "canManage"
                     FROM meetings m WHERE m.owner_id = %s OR EXISTS (
                         SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.user_id = %s)
                     ORDER BY m.starts_at DESC, m.id""",

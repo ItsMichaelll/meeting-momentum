@@ -475,6 +475,181 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(data))
         self.assertEqual(self.call("GET", "/profile")[0], 200)
 
+    def test_create_saves_full_meeting_and_deduplicates_members(self):
+        status, data = self.call(
+            "POST",
+            "/meetings",
+            "owner",
+            {
+                "title": "Planning",
+                "description": "A short description",
+                "agenda": "First topic\nSecond topic",
+                "startsAt": "2026-12-01T10:00:00-05:00",
+                "endsAt": "2026-12-01T11:00:00-05:00",
+                "status": "scheduled",
+                "participantIds": [MEMBER, MEMBER.upper(), OWNER, OUTSIDER],
+            },
+        )
+        self.assertEqual(status, 201)
+        meeting = data["meeting"]
+        self.assertEqual(meeting["ownerName"], "Owner")
+        self.assertEqual(
+            {p["id"] for p in meeting["participants"]}, {OWNER, MEMBER, OUTSIDER}
+        )
+        self.assertEqual(sum(p["isOwner"] for p in meeting["participants"]), 1)
+        _, saved = self.call("GET", "/meetings/" + meeting["id"], "member")
+        self.assertEqual(saved["meeting"]["agenda"], "First topic\nSecond topic")
+        self.assertEqual(saved["meeting"]["description"], "A short description")
+        self.assertEqual(saved["meeting"]["startsAt"], "2026-12-01T15:00:00+00:00")
+
+    def test_invalid_participants_roll_back_entire_creation(self):
+        for ids in [[str(uuid4())], "not-a-list", [None], [MEMBER] * 201]:
+            with self.subTest(ids=ids):
+                status, _ = self.call(
+                    "POST",
+                    "/meetings",
+                    "new-user",
+                    {
+                        "title": "Should not exist",
+                        "startsAt": "2026-12-01T10:00:00Z",
+                        "participantIds": ids,
+                    },
+                )
+                self.assertEqual(status, 400)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+        self.assertEqual(
+            self.scalar("SELECT count(*) FROM users WHERE cognito_sub='new-user'"), 0
+        )
+
+    def test_owner_can_replace_members_and_edit_fields_in_one_save(self):
+        path = "/meetings/" + MEETING
+        status, updated = self.call(
+            "PATCH",
+            path,
+            "owner",
+            {
+                "title": "Revised",
+                "agenda": "New agenda",
+                "description": "New description",
+                "startsAt": "2026-12-02T10:00:00Z",
+                "endsAt": None,
+                "status": "completed",
+                "participantIds": [OUTSIDER, OUTSIDER],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            {p["id"] for p in updated["meeting"]["participants"]}, {OWNER, OUTSIDER}
+        )
+        self.assertEqual(self.call("GET", path, "member")[0], 404)
+        _, loaded = self.call("GET", path, "outsider")
+        for field, value in {
+            "title": "Revised",
+            "agenda": "New agenda",
+            "description": "New description",
+            "status": "completed",
+            "endsAt": None,
+        }.items():
+            self.assertEqual(loaded["meeting"][field], value)
+        # Removing membership does not revoke independently assigned work.
+        self.assertEqual(
+            self.call(
+                "PATCH", "/action-items/" + ITEM, "member", {"status": "completed"}
+            )[0],
+            200,
+        )
+
+    def test_replacing_members_always_keeps_owner_and_preserves_notes(self):
+        self.assertEqual(
+            self.call(
+                "PATCH", "/meetings/" + MEETING, "owner", {"notes": "Keep these notes"}
+            )[0],
+            200,
+        )
+        _, result = self.call(
+            "PATCH", "/meetings/" + MEETING, "owner", {"participantIds": []}
+        )
+        self.assertEqual([p["id"] for p in result["meeting"]["participants"]], [OWNER])
+        self.assertEqual(result["meeting"]["notes"], "Keep these notes")
+
+    def test_invalid_edit_leaves_existing_fields_and_members_unchanged(self):
+        status, _ = self.call(
+            "PATCH",
+            "/meetings/" + MEETING,
+            "owner",
+            {
+                "title": "Should not save",
+                "participantIds": [str(uuid4())],
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(
+            self.scalar("SELECT title FROM meetings WHERE id=%s", (MEETING,)),
+            "Our meeting",
+        )
+        self.assertEqual(
+            self.scalar(
+                "SELECT count(*) FROM meeting_participants WHERE meeting_id=%s AND user_id=%s",
+                (MEETING, MEMBER),
+            ),
+            1,
+        )
+
+    def test_notes_save_and_clear_without_changing_other_meeting_data(self):
+        path = "/meetings/" + MEETING
+        self.call("PATCH", path, "owner", {"agenda": "Keep agenda"})
+        for notes in ["First line\nSecond line", "Updated notes", ""]:
+            self.assertEqual(
+                self.call("PATCH", path, "owner", {"notes": notes})[0], 200
+            )
+            _, loaded = self.call("GET", path, "member")
+            self.assertEqual(loaded["meeting"]["notes"], notes)
+            self.assertEqual(loaded["meeting"]["agenda"], "Keep agenda")
+            self.assertIn(MEMBER, {p["id"] for p in loaded["meeting"]["participants"]})
+
+    def test_members_cannot_change_notes_or_membership_with_bulk_patch(self):
+        for body in [{"notes": "Unauthorized"}, {"participantIds": [OUTSIDER]}]:
+            for subject, expected in [
+                ("member", 403),
+                ("outsider", 404),
+                ("other-owner", 404),
+            ]:
+                with self.subTest(subject=subject, body=body):
+                    self.assertEqual(
+                        self.call("PATCH", "/meetings/" + MEETING, subject, body)[0],
+                        expected,
+                    )
+
+    def test_meeting_details_include_existing_decisions_and_assignment_names(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO decisions(meeting_id,author_id,description) VALUES(%s,%s,%s)",
+                (MEETING, OWNER, "Recorded decision"),
+            )
+        status, data = self.call("GET", "/meetings/" + MEETING, "member")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            data["meeting"]["decisions"][0]["description"], "Recorded decision"
+        )
+        self.assertEqual(data["meeting"]["decisions"][0]["authorName"], "Owner")
+        self.assertEqual(data["meeting"]["actionItems"][0]["assigneeName"], "Member")
+
+    def test_invalid_extended_meeting_fields_do_not_create_records(self):
+        for extra in [
+            {"status": "invalid"},
+            {"agenda": None},
+            {"description": "x" * 20001},
+        ]:
+            with self.subTest(extra=extra):
+                status, _ = self.call(
+                    "POST",
+                    "/meetings",
+                    "owner",
+                    {"title": "Test", "startsAt": "2026-12-01T10:00:00Z", **extra},
+                )
+                self.assertEqual(status, 400)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

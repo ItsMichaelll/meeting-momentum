@@ -52,3 +52,17 @@ meetings they own or have joined. No admin role selection is needed.
 
 Sample profiles use placeholder Cognito subjects. A new registration will start
 with an empty meeting list rather than inherit the sample users' records.
+
+## Meetings
+
+Select **New meeting** to enter its title, dates, description, agenda, status and
+participants. The owner is included automatically. Select a meeting card to open
+its details; owners can use **Edit meeting** and **Save notes**, while participants
+see a read-only view. Existing decisions and action items appear on the same page.
+
+Details use `/meetings/details/?id=<uuid>` so direct links and refresh work on the
+S3 static site. Keep the `id` query parameter when sharing a link.
+
+Deploy this branch's backend before testing the extended forms against AWS; the
+previous API does not accept the new creation/participant fields. Environment
+values are unchanged, and no schema migration is needed.
