@@ -12,6 +12,7 @@ import {
   type MeetingInput,
   type User,
 } from "../lib/api";
+import { meetingChanges } from "../lib/meeting-changes";
 import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
@@ -105,7 +106,12 @@ function MeetingDetailView({
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState("");
   async function saveDetails(input: MeetingInput) {
-    const data = await updateMeeting(meeting.id, input);
+    const changes = meetingChanges(meeting, input);
+    if (Object.keys(changes).length === 0) {
+      setEditing(false);
+      return;
+    }
+    const data = await updateMeeting(meeting.id, changes);
     onChange(data.meeting);
     setEditing(false);
     setNotice("Meeting updated");
