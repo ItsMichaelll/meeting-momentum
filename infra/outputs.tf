@@ -8,6 +8,11 @@ output "frontend_bucket" {
   value       = module.s3_frontend.bucket_id
 }
 
+output "media_bucket" {
+  description = "Private bucket holding uploaded meeting recordings."
+  value       = module.s3_media.bucket_id
+}
+
 output "api_invoke_url" {
   description = "URL of the deployed API Gateway route."
   value       = module.api_gateway.invoke_url

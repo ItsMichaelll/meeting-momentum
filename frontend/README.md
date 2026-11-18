@@ -60,6 +60,19 @@ participants. The owner is included automatically. Select a meeting card to open
 its details; owners can use **Edit meeting** and **Save notes**, while participants
 see a read-only view. Existing decisions and action items appear on the same page.
 
+### Recordings
+
+Owners can attach an MP4 recording (up to 2 GB) in two places: the optional
+**Recording** field in **New meeting**, or **Upload recording** on the meeting's
+details page. The file goes straight from the browser to the private media
+bucket, with a progress bar; keep the page open until it finishes. Participants
+see the uploaded recordings list. If the upload fails after a meeting is
+created, the meeting is kept and the recording can be uploaded again from its
+details page. Deleting a meeting also deletes its recordings.
+
+Uploads from `pnpm dev` work only on `http://localhost:3000`, the one local
+origin the bucket allows.
+
 Details use `/meetings/details/?id=<uuid>` so direct links and refresh work on the
 S3 static site. Keep the `id` query parameter when sharing a link.
 

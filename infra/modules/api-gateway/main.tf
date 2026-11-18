@@ -14,6 +14,8 @@ locals {
     "${var.rest_api_path}/{meetingId}"                       = ["get", "patch", "delete"]
     "${var.rest_api_path}/{meetingId}/participants"          = ["post"]
     "${var.rest_api_path}/{meetingId}/participants/{userId}" = ["delete"]
+    "${var.rest_api_path}/{meetingId}/recordings"            = ["post"]
+    "${var.rest_api_path}/{meetingId}/recordings/{fileId}"   = ["patch"]
     "/profile"                                               = ["get", "patch"]
     "/users"                                                 = ["get"]
     "/action-items"                                          = ["get"]

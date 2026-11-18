@@ -10,7 +10,7 @@ import json
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -169,15 +169,137 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
         self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 0)
 
-    def test_deletion_does_not_orphan_uploaded_files(self):
+    def test_deletion_removes_uploaded_files_from_storage(self):
         with self.db, self.db.cursor() as cur:
             cur.execute(
-                "INSERT INTO uploaded_files(meeting_id,uploaded_by,kind,original_name,content_type,s3_bucket,s3_key) VALUES(%s,%s,'document','notes.txt','text/plain','test-bucket','notes.txt')",
+                "INSERT INTO uploaded_files(meeting_id,uploaded_by,kind,original_name,content_type,s3_bucket,s3_key) VALUES(%s,%s,'recording','call.mp4','video/mp4','test-bucket','call.mp4')",
                 (MEETING, OWNER),
             )
-        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
+        storage = MagicMock()
+        with patch.object(self.handler, "_s3", return_value=storage):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        storage.delete_object.assert_called_once_with(
+            Bucket="test-bucket", Key="call.mp4"
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 1)
+
+    def test_storage_failure_keeps_meeting_and_file_records(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO uploaded_files(meeting_id,uploaded_by,kind,original_name,content_type,s3_bucket,s3_key) VALUES(%s,%s,'recording','call.mp4','video/mp4','test-bucket','call.mp4')",
+                (MEETING, OWNER),
+            )
+        storage = MagicMock()
+        storage.delete_object.side_effect = RuntimeError("storage unavailable")
+        with patch.object(self.handler, "_s3", return_value=storage):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 500)
         self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 1)
         self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+
+    def start_upload(self, subject="owner", **overrides):
+        body = {"fileName": "Weekly sync.mp4", "contentType": "video/mp4"}
+        body["sizeBytes"] = 1234
+        body.update(overrides)
+        return self.call("POST", f"/meetings/{MEETING}/recordings", subject, body)
+
+    def test_owner_uploads_recording_and_it_appears_after_confirmation(self):
+        storage = MagicMock()
+        storage.generate_presigned_post.return_value = {
+            "url": "https://media.example/",
+            "fields": {"key": "k"},
+        }
+        storage.head_object.return_value = {"ContentLength": 1234}
+        with (
+            patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            status, started = self.start_upload()
+            self.assertEqual(status, 201)
+            self.assertEqual(started["upload"]["url"], "https://media.example/")
+            bucket, key = storage.generate_presigned_post.call_args.args
+            self.assertEqual(bucket, "media-bucket")
+            self.assertEqual(
+                key, f"meetings/{MEETING}/recordings/{started['recordingId']}.mp4"
+            )
+            self.assertIn(
+                ["content-length-range", 1234, 1234],
+                storage.generate_presigned_post.call_args.kwargs["Conditions"],
+            )
+            # Pending uploads are not listed as recordings.
+            _, before = self.call("GET", f"/meetings/{MEETING}", "member")
+            self.assertEqual(before["meeting"]["recordings"], [])
+            path = f"/meetings/{MEETING}/recordings/{started['recordingId']}"
+            status, finished = self.call("PATCH", path)
+            self.assertEqual(status, 200)
+            self.assertEqual(self.call("PATCH", path)[0], 200)
+        storage.head_object.assert_called_once_with(Bucket="media-bucket", Key=key)
+        recordings = finished["meeting"]["recordings"]
+        self.assertEqual(len(recordings), 1)
+        self.assertEqual(recordings[0]["fileName"], "Weekly sync.mp4")
+        self.assertEqual(recordings[0]["sizeBytes"], 1234)
+        self.assertEqual(recordings[0]["uploadedByName"], "Owner")
+        _, seen = self.call("GET", f"/meetings/{MEETING}", "member")
+        self.assertEqual(seen["meeting"]["recordings"][0]["id"], started["recordingId"])
+
+    def test_only_owner_can_upload_recordings(self):
+        storage = MagicMock()
+        with (
+            patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            self.assertEqual(self.start_upload("member")[0], 403)
+            self.assertEqual(self.start_upload("outsider")[0], 404)
+            self.assertEqual(
+                self.call(
+                    "PATCH", f"/meetings/{MEETING}/recordings/{uuid4()}", "member"
+                )[0],
+                403,
+            )
+        storage.generate_presigned_post.assert_not_called()
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 0)
+
+    def test_invalid_recordings_are_rejected_before_signing(self):
+        storage = MagicMock()
+        with (
+            patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            for overrides in [
+                {"contentType": "video/quicktime"},
+                {"fileName": "notes.txt"},
+                {"fileName": ""},
+                {"sizeBytes": 0},
+                {"sizeBytes": 2 * 1024**3 + 1},
+                {"sizeBytes": "1234"},
+                {"sizeBytes": True},
+                {"s3Key": "elsewhere.mp4"},
+            ]:
+                with self.subTest(overrides=overrides):
+                    self.assertEqual(self.start_upload(**overrides)[0], 400)
+        storage.generate_presigned_post.assert_not_called()
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 0)
+
+    def test_unfinished_or_foreign_uploads_cannot_be_confirmed(self):
+        from botocore.exceptions import ClientError
+
+        storage = MagicMock()
+        storage.generate_presigned_post.return_value = {"url": "u", "fields": {}}
+        storage.head_object.side_effect = ClientError(
+            {"Error": {"Code": "404"}}, "HeadObject"
+        )
+        with (
+            patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            _, started = self.start_upload()
+            path = f"/meetings/{MEETING}/recordings/{started['recordingId']}"
+            self.assertEqual(self.call("PATCH", path)[0], 409)
+            other = f"/meetings/{OTHER_MEETING}/recordings/{started['recordingId']}"
+            self.assertEqual(self.call("PATCH", other, "other-owner")[0], 404)
+        self.assertEqual(
+            self.scalar("SELECT upload_status FROM uploaded_files"), "pending"
+        )
 
     def test_only_meeting_owner_can_delete(self):
         for subject, expected in (
@@ -289,6 +411,8 @@ class ApiPermissionTests(unittest.TestCase):
             ("PATCH", "/meetings/" + MEETING),
             ("POST", f"/meetings/{MEETING}/participants"),
             ("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}"),
+            ("POST", f"/meetings/{MEETING}/recordings"),
+            ("PATCH", f"/meetings/{MEETING}/recordings/{ITEM}"),
             ("GET", "/action-items"),
             ("PATCH", "/action-items/" + ITEM),
         ]:

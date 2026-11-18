@@ -17,6 +17,7 @@ import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
 import { MeetingForm } from "./meeting-form";
+import { MeetingRecordings } from "./meeting-recordings";
 import { SuccessNotice } from "./success-notice";
 
 const dateTime = (value: string) =>
@@ -175,6 +176,7 @@ function MeetingDetailView({
             )}
           </section>
           <MeetingNotes meeting={meeting} onChange={onChange} />
+          <MeetingRecordings meeting={meeting} onChange={onChange} />
           <section
             className="meeting-section"
             aria-labelledby="decisions-heading"
@@ -309,8 +311,8 @@ function MeetingDetailView({
             aria-busy={deletePending}
           >
             <p>
-              Permanently delete “{meeting.title}” and its notes, decisions, and
-              action items? This cannot be undone.
+              Permanently delete “{meeting.title}” and its notes, decisions,
+              action items, and recordings? This cannot be undone.
             </p>
             {deleteError && (
               <p className="auth-alert" role="alert">

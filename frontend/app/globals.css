@@ -1927,6 +1927,28 @@ svg {
   color: var(--muted);
   font-size: 12px;
 }
+.recording-upload {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+.recording-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.recording-progress progress {
+  flex: 1;
+  min-width: 0;
+  height: 8px;
+  accent-color: var(--blue-dark);
+}
+.auth-field input[type="file"] {
+  min-height: 0;
+  cursor: pointer;
+}
 .meeting-detail-page button,
 .meetings-page button,
 .meeting-dialog button {

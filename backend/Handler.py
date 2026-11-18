@@ -7,14 +7,36 @@ import logging
 import os
 import re
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import boto3
 import psycopg2
+from botocore.config import Config
+from botocore.exceptions import ClientError
 from psycopg2.extras import RealDictCursor
 
 _conn = None
+_s3_client = None
 logger = logging.getLogger(__name__)
+
+# Amazon Transcribe accepts media files up to 2 GB.
+MAX_RECORDING_BYTES = 2 * 1024**3
+UPLOAD_FORM_SECONDS = 15 * 60
+
+
+def _s3():
+    global _s3_client
+    if _s3_client is None:
+        region = os.environ["AWS_REGION"]
+        # Regional virtual-hosted URLs avoid S3 redirects, which browsers
+        # reject during a cross-origin upload.
+        _s3_client = boto3.client(
+            "s3",
+            region_name=region,
+            endpoint_url=f"https://s3.{region}.amazonaws.com",
+            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        )
+    return _s3_client
 
 
 def _get_conn():
@@ -90,6 +112,8 @@ MEETING_COLUMNS = """m.id, m.owner_id AS "ownerId", m.title, m.description,
 ACTION_COLUMNS = '''a.id, a.meeting_id AS "meetingId", a.assignee_id AS "assigneeId",
     a.description, a.due_at AS "dueAt", a.status, a.progress_notes AS "progressNotes",
     a.completed_at AS "completedAt"'''
+RECORDING_COLUMNS = '''f.id, f.original_name AS "fileName", f.size_bytes AS "sizeBytes",
+    u.display_name AS "uploadedByName", f.created_at AS "uploadedAt"'''
 
 
 def _profile(cur, identity):
@@ -287,7 +311,72 @@ def _meeting_details(cur, meeting, user_id):
         (user_id, meeting["id"]),
     )
     meeting["actionItems"] = [dict(row) for row in cur.fetchall()]
+    # Unfinished uploads stay hidden until the API has confirmed them in S3.
+    cur.execute(
+        f"""SELECT {RECORDING_COLUMNS} FROM uploaded_files f
+            JOIN users u ON u.id = f.uploaded_by
+            WHERE f.meeting_id = %s AND f.kind = 'recording' AND f.upload_status = 'uploaded'
+            ORDER BY f.created_at, f.id""",
+        (meeting["id"],),
+    )
+    meeting["recordings"] = [dict(row) for row in cur.fetchall()]
     return response(200, {"meeting": meeting})
+
+
+def _start_recording_upload(cur, event, meeting, user_id):
+    data = _body(event, {"fileName", "contentType", "sizeBytes"})
+    name = _text(data.get("fileName"), "file name", maximum=255, required=True)
+    if data.get("contentType") != "video/mp4" or not name.lower().endswith(".mp4"):
+        raise ApiError(400, "Choose an MP4 video file.")
+    size = data.get("sizeBytes")
+    if type(size) is not int or not 0 < size <= MAX_RECORDING_BYTES:
+        raise ApiError(400, "Choose an MP4 recording up to 2 GB.")
+    bucket = os.environ["MEDIA_BUCKET"]
+    file_id = str(uuid4())
+    key = f"meetings/{meeting['id']}/recordings/{file_id}.mp4"
+    cur.execute(
+        """INSERT INTO uploaded_files (id, meeting_id, uploaded_by, kind, original_name,
+            content_type, size_bytes, s3_bucket, s3_key)
+            VALUES (%s, %s, %s, 'recording', %s, 'video/mp4', %s, %s, %s)""",
+        (file_id, meeting["id"], user_id, name, size, bucket, key),
+    )
+    # S3 enforces the type and exact declared size, so the browser cannot
+    # substitute a different or larger file using this form.
+    upload = _s3().generate_presigned_post(
+        bucket,
+        key,
+        Fields={"Content-Type": "video/mp4"},
+        Conditions=[{"Content-Type": "video/mp4"}, ["content-length-range", size, size]],
+        ExpiresIn=UPLOAD_FORM_SECONDS,
+    )
+    return response(201, {"recordingId": file_id, "upload": upload})
+
+
+def _finish_recording_upload(cur, meeting, file_id, user_id):
+    cur.execute(
+        """SELECT id, s3_bucket, s3_key, upload_status FROM uploaded_files
+            WHERE id = %s AND meeting_id = %s AND kind = 'recording' FOR UPDATE""",
+        (_uuid(file_id), meeting["id"]),
+    )
+    recording = cur.fetchone()
+    if not recording:
+        raise ApiError(404, "Recording not found.")
+    if recording["upload_status"] != "uploaded":
+        try:
+            stored = _s3().head_object(
+                Bucket=recording["s3_bucket"], Key=recording["s3_key"]
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                raise ApiError(
+                    409, "The recording hasn't finished uploading. Please try again."
+                ) from None
+            raise
+        cur.execute(
+            "UPDATE uploaded_files SET upload_status = 'uploaded', size_bytes = %s WHERE id = %s",
+            (stored["ContentLength"], recording["id"]),
+        )
+    return _meeting_details(cur, meeting, user_id)
 
 
 def _update_meeting(cur, event, meeting):
@@ -410,17 +499,17 @@ def _update_action(cur, event, item_id, profile):
 def _delete_meeting(cur, meeting):
     meeting_id = meeting["id"]
     # External resources need their own cleanup before their database links vanish.
+    # Recordings are removed below; AI jobs and schedules need their own cleanup.
     cur.execute(
-        """SELECT EXISTS(SELECT 1 FROM uploaded_files WHERE meeting_id = %s)
-        OR EXISTS(SELECT 1 FROM ai_results WHERE meeting_id = %s
+        """SELECT EXISTS(SELECT 1 FROM ai_results WHERE meeting_id = %s
             AND (external_job_id IS NOT NULL OR result_s3_bucket IS NOT NULL))
         OR EXISTS(SELECT 1 FROM reminders r JOIN action_items a ON a.id = r.action_item_id
             WHERE a.meeting_id = %s AND r.scheduler_name IS NOT NULL) AS linked""",
-        (meeting_id, meeting_id, meeting_id),
+        (meeting_id, meeting_id),
     )
     if cur.fetchone()["linked"]:
         raise ApiError(
-            409, "Remove linked files and scheduled jobs before deleting this meeting."
+            409, "Remove linked AI jobs and scheduled reminders before deleting this meeting."
         )
     cur.execute(
         "DELETE FROM reminders WHERE action_item_id IN (SELECT id FROM action_items WHERE meeting_id = %s)",
@@ -433,9 +522,18 @@ def _delete_meeting(cur, meeting):
         (meeting_id,),
     )
     cur.execute("DELETE FROM ai_results WHERE meeting_id = %s", (meeting_id,))
+    cur.execute(
+        "DELETE FROM uploaded_files WHERE meeting_id = %s RETURNING s3_bucket, s3_key",
+        (meeting_id,),
+    )
+    stored_files = cur.fetchall()
     cur.execute("DELETE FROM decisions WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meeting_participants WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
+    # Delete stored bytes last: a database failure above rolls back with the
+    # recordings intact, and an S3 failure here rolls the database back too.
+    for stored in stored_files:
+        _s3().delete_object(Bucket=stored["s3_bucket"], Key=stored["s3_key"])
     return response(200, {"message": "Meeting deleted."})
 
 
@@ -482,6 +580,14 @@ def _dispatch(cur, event, method, path, profile):
         return response(200, {"actionItems": [dict(row) for row in cur.fetchall()]})
     elif (match := re.fullmatch(r"/action-items/([^/]+)", path)) and method == "PATCH":
         return _update_action(cur, event, match[1], profile)
+    elif match := re.fullmatch(r"/meetings/([^/]+)/recordings(?:/([^/]+))?", path):
+        # Like notes, recordings are managed only by the meeting's owner.
+        if match[2] is None and method == "POST":
+            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            return _start_recording_upload(cur, event, meeting, user_id)
+        if match[2] is not None and method == "PATCH":
+            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            return _finish_recording_upload(cur, meeting, match[2], user_id)
     elif match := re.fullmatch(
         r"/meetings/([^/]+)(?:/participants(?:/([^/]+))?)?", path
     ):

@@ -4,6 +4,6 @@ variable "name" {
 }
 
 variable "aws_region" {
-  description = "AWS region for the Secrets Manager endpoint."
+  description = "AWS region for the private Secrets Manager and S3 endpoints."
   type        = string
 }

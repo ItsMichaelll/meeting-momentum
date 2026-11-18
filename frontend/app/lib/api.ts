@@ -133,6 +133,15 @@ export type MeetingDetails = MeetingSummary & {
     progressNotes: string;
     completedAt: string | null;
   }[];
+  // Absent when the deployed API predates recording uploads.
+  recordings?: Recording[];
+};
+export type Recording = {
+  id: string;
+  fileName: string;
+  sizeBytes: number;
+  uploadedByName: string;
+  uploadedAt: string;
 };
 export type MeetingInput = {
   title: string;
@@ -169,4 +178,74 @@ export function updateMeeting(
 
 export function deleteMeeting(id: string): Promise<{ message: string }> {
   return request(`/meetings/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// Matches the API limit, which follows Amazon Transcribe's 2 GB maximum.
+export const MAX_RECORDING_BYTES = 2 * 1024 ** 3;
+
+export function recordingProblem(file: File): string | null {
+  if (!/\.mp4$/i.test(file.name) || (file.type && file.type !== "video/mp4"))
+    return "Choose an MP4 video file.";
+  if (file.size === 0 || file.size > MAX_RECORDING_BYTES)
+    return "Choose an MP4 recording up to 2 GB.";
+  return null;
+}
+
+type UploadForm = { url: string; fields: Record<string, string> };
+
+// The video goes straight to S3 because the API cannot accept large bodies.
+// XMLHttpRequest is used because fetch cannot report upload progress.
+function sendToStorage(
+  upload: UploadForm,
+  file: File,
+  onProgress?: (percent: number) => void,
+) {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(upload.fields))
+    form.append(name, value);
+  form.append("file", file); // S3 requires the file to be the last field.
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", upload.url);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable)
+        onProgress?.(Math.round((event.loaded / event.total) * 100));
+    };
+    xhr.onload = () =>
+      xhr.status >= 200 && xhr.status < 300
+        ? resolve()
+        : reject(new Error("The recording upload failed. Please try again."));
+    xhr.onerror = () =>
+      reject(
+        new Error(
+          "The recording upload was interrupted. Check your connection and try again.",
+        ),
+      );
+    xhr.send(form);
+  });
+}
+
+export async function uploadRecording(
+  meetingId: string,
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<{ meeting: MeetingDetails }> {
+  const problem = recordingProblem(file);
+  if (problem) throw new Error(problem);
+  const path = `/meetings/${encodeURIComponent(meetingId)}/recordings`;
+  const started: { recordingId: string; upload: UploadForm } = await request(
+    path,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        fileName: file.name,
+        contentType: "video/mp4",
+        sizeBytes: file.size,
+      }),
+    },
+  );
+  await sendToStorage(started.upload, file, onProgress);
+  return request(`${path}/${encodeURIComponent(started.recordingId)}`, {
+    method: "PATCH",
+  });
 }

@@ -6,6 +6,7 @@ import {
   fetchMeetings,
   fetchUsers,
   createMeeting,
+  uploadRecording,
   type MeetingInput,
   type MeetingSummary,
   type User,
@@ -85,6 +86,7 @@ export function MeetingsContent() {
   const [creating, setCreating] = useState(false);
   const [pending, setPending] = useState(false);
   const [created, setCreated] = useState<MeetingSummary | null>(null);
+  const [recordingError, setRecordingError] = useState("");
   const prepare = useCallback(async (signal: AbortSignal) => {
     const [data, users] = await Promise.all([
       fetchMeetings(signal),
@@ -95,8 +97,24 @@ export function MeetingsContent() {
       setDirectory(users);
     }
   }, []);
-  async function create(meeting: MeetingInput) {
+  async function create(
+    meeting: MeetingInput,
+    recording: File | null,
+    onUploadProgress: (percent: number) => void,
+  ) {
     const data = await createMeeting(meeting);
+    // The meeting now exists, so an upload failure must not keep the form open
+    // and invite a second, duplicate create.
+    let uploadError = "";
+    if (recording) {
+      try {
+        await uploadRecording(data.meeting.id, recording, onUploadProgress);
+      } catch (error) {
+        uploadError =
+          error instanceof Error ? error.message : "Please try again.";
+      }
+    }
+    setRecordingError(uploadError);
     setMeetings((previous) =>
       [...previous, data.meeting].sort(
         (a, b) =>
@@ -125,8 +143,17 @@ export function MeetingsContent() {
             title="Meeting created"
             description={created.title}
             action={{ href: meetingUrl(created.id), label: "View meeting" }}
-            onDismiss={() => setCreated(null)}
+            onDismiss={() => {
+              setCreated(null);
+              setRecordingError("");
+            }}
           />
+        )}
+        {created && recordingError && (
+          <p className="auth-alert meeting-confirmation" role="alert">
+            The recording didn&apos;t upload: {recordingError} You can upload it
+            from the meeting page.
+          </p>
         )}
         <section
           aria-labelledby="meeting-list-title"
@@ -165,6 +192,7 @@ export function MeetingsContent() {
               onCancel={() => setCreating(false)}
               onPendingChange={setPending}
               submitLabel="Create meeting"
+              allowRecording
             />
           </MeetingDialog>
         )}

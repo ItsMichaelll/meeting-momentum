@@ -29,6 +29,20 @@ resource "aws_iam_role_policy" "read_secret" {
   policy = data.aws_iam_policy_document.read_secret.json
 }
 
+# The API signs browser uploads, confirms they arrived, and removes recordings
+# when their meeting is deleted.
+data "aws_iam_policy_document" "media" {
+  statement {
+    actions   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
+    resources = ["${var.media_bucket_arn}/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "media" {
+  name   = "meeting-recordings"
+  role   = var.execution_role_name
+  policy = data.aws_iam_policy_document.media.json
+}
 
 data "archive_file" "lambda_zip" {
   # Run backend/build_lambda.py before Terraform to include Linux dependencies.
@@ -58,10 +72,11 @@ resource "aws_lambda_function" "this" {
       DB_PORT       = tostring(var.db_port)
       DB_NAME       = var.db_name
       DB_SECRET_ARN = var.db_secret_arn
+      MEDIA_BUCKET  = var.media_bucket_name
     }
   }
 
-  depends_on = [aws_iam_role_policy.read_secret]
+  depends_on = [aws_iam_role_policy.read_secret, aws_iam_role_policy.media]
 }
 resource "aws_lambda_function_url" "this" {
   count              = var.enable_function_url ? 1 : 0

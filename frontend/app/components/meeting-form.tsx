@@ -1,11 +1,12 @@
 "use client";
 
 import { useRef, useState, type FormEvent } from "react";
-import type {
-  MeetingDetails,
-  MeetingInput,
-  MeetingStatus,
-  User,
+import {
+  recordingProblem,
+  type MeetingDetails,
+  type MeetingInput,
+  type MeetingStatus,
+  type User,
 } from "../lib/api";
 import { DateTimePicker } from "./date-time-picker";
 
@@ -24,15 +25,23 @@ export function MeetingForm({
   onCancel,
   onPendingChange,
   submitLabel,
+  allowRecording = false,
 }: {
   initial?: MeetingDetails;
   users: User[];
   ownerId: string;
-  onSave: (meeting: MeetingInput) => Promise<void>;
+  onSave: (
+    meeting: MeetingInput,
+    recording: File | null,
+    onUploadProgress: (percent: number) => void,
+  ) => Promise<void>;
   onCancel: () => void;
   onPendingChange?: (pending: boolean) => void;
   submitLabel: string;
+  allowRecording?: boolean;
 }) {
+  const [recording, setRecording] = useState<File | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [title, setTitle] = useState(initial?.title ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
   const [agenda, setAgenda] = useState(initial?.agenda ?? "");
@@ -82,25 +91,34 @@ export function MeetingForm({
       setError("The end time must be after the start time.");
       return;
     }
+    const recordingError = recording && recordingProblem(recording);
+    if (recordingError) {
+      setError(recordingError);
+      return;
+    }
     busy.current = true;
     setPending(true);
     onPendingChange?.(true);
     try {
-      await onSave({
-        title: title.trim(),
-        description,
-        agenda,
-        status,
-        startsAt:
-          initial && startsAt === toLocalDateTime(initial.startsAt)
-            ? initial.startsAt
-            : start.toISOString(),
-        endsAt:
-          initial && endsAt === toLocalDateTime(initial.endsAt)
-            ? initial.endsAt
-            : (end?.toISOString() ?? null),
-        participantIds: participants,
-      });
+      await onSave(
+        {
+          title: title.trim(),
+          description,
+          agenda,
+          status,
+          startsAt:
+            initial && startsAt === toLocalDateTime(initial.startsAt)
+              ? initial.startsAt
+              : start.toISOString(),
+          endsAt:
+            initial && endsAt === toLocalDateTime(initial.endsAt)
+              ? initial.endsAt
+              : (end?.toISOString() ?? null),
+          participantIds: participants,
+        },
+        recording,
+        setUploadProgress,
+      );
     } catch (err) {
       setError(
         err instanceof Error
@@ -110,6 +128,7 @@ export function MeetingForm({
     } finally {
       busy.current = false;
       setPending(false);
+      setUploadProgress(null);
       onPendingChange?.(false);
     }
   }
@@ -191,6 +210,25 @@ export function MeetingForm({
             placeholder="What will you cover?"
           />
         </div>
+        {allowRecording && (
+          <div className="auth-field">
+            <label htmlFor="meeting-recording">
+              Recording <span className="meeting-optional">(optional)</span>
+            </label>
+            <input
+              id="meeting-recording"
+              type="file"
+              accept="video/mp4,.mp4"
+              aria-describedby="meeting-recording-hint"
+              onChange={(event) =>
+                setRecording(event.target.files?.[0] ?? null)
+              }
+            />
+            <p id="meeting-recording-hint" className="auth-hint">
+              MP4, up to 2 GB. It uploads after the meeting is created.
+            </p>
+          </div>
+        )}
         <fieldset className="participant-picker">
           <legend>
             Participants{" "}
@@ -248,6 +286,16 @@ export function MeetingForm({
           </div>
         </fieldset>
       </fieldset>
+      {uploadProgress !== null && (
+        <div className="recording-progress">
+          <progress
+            max={100}
+            value={uploadProgress}
+            aria-label="Recording upload progress"
+          />
+          <span role="status">Uploading recording… {uploadProgress}%</span>
+        </div>
+      )}
       {error && (
         <p className="auth-alert" role="alert">
           {error}
@@ -267,7 +315,11 @@ export function MeetingForm({
           className="button button-primary"
           disabled={pending}
         >
-          {pending ? "Saving…" : submitLabel}
+          {pending
+            ? uploadProgress !== null
+              ? "Uploading…"
+              : "Saving…"
+            : submitLabel}
         </button>
       </div>
     </form>
