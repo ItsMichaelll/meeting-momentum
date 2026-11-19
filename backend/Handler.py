@@ -655,6 +655,7 @@ def _delete_meeting(cur, meeting):
     # write its output after the meeting is gone, and schedules need their own cleanup.
     cur.execute(
         """SELECT EXISTS(SELECT 1 FROM ai_results WHERE meeting_id = %s
+            AND external_job_id IS NOT NULL
             AND processing_status IN ('queued', 'processing')) AS running,
         EXISTS(SELECT 1 FROM reminders r JOIN action_items a ON a.id = r.action_item_id
             WHERE a.meeting_id = %s AND r.scheduler_name IS NOT NULL) AS scheduled""",
