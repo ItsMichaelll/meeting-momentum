@@ -77,8 +77,10 @@ origin the bucket allows.
 
 Each uploaded recording is transcribed automatically by Amazon Transcribe. The
 recording shows **Transcribing…** and the page checks for the result every 15
-seconds; a few minutes is typical. A failed job shows its reason, and the owner
-can select **Retry transcription**.
+seconds; a few minutes is typical. If it seems stuck, the owner can select
+**Check status** to ask Amazon Transcribe directly; this never starts a second
+job. A failed job shows its reason, and the owner can select **Retry
+transcription**.
 
 Open **Transcript** under a recording to read it. Owners can correct the text,
 **Save changes**, and **Approve** it. Changing an approved transcript clears the

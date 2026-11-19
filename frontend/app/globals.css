@@ -2276,3 +2276,73 @@ svg {
 .meeting-delete-confirmation .meeting-manage-actions {
   justify-content: flex-end;
 }
+
+/* Meetings whose deletion is unfinished */
+.status-deleting {
+  background: #f3eae7;
+  color: #86503c;
+}
+.meeting-deleting-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 24px;
+  line-height: 1.5;
+}
+
+/* Recording uploads continue across pages */
+.upload-toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  display: grid;
+  gap: 10px;
+  width: min(360px, calc(100% - 32px));
+}
+.upload-toast {
+  display: grid;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fffefb;
+  color: var(--ink);
+  font-size: 13px;
+  box-shadow: 0 10px 30px #00031f1f;
+}
+.upload-toast-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+}
+.upload-toast-heading .icon-close {
+  width: 28px;
+  height: 28px;
+}
+.upload-toast p {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.upload-toast progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--blue-dark);
+}
+.upload-toast a {
+  color: var(--blue-dark);
+  font-weight: 600;
+}
+.upload-toast-done {
+  border-color: #b9d7bf;
+}
+.upload-toast-error {
+  border-color: #e3b9b3;
+}
+.upload-toast .upload-toast-error {
+  color: #8b3127;
+}

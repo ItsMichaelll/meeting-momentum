@@ -6,7 +6,6 @@ import {
   fetchMeetings,
   fetchUsers,
   createMeeting,
-  uploadRecording,
   type MeetingInput,
   type MeetingSummary,
   type User,
@@ -16,6 +15,7 @@ import { AuthGate } from "./auth-gate";
 import { MeetingForm } from "./meeting-form";
 import { MeetingDialog } from "./meeting-dialog";
 import { SuccessNotice } from "./success-notice";
+import { useStartUpload } from "./upload-provider";
 
 export function meetingUrl(id: string) {
   return `/meetings/details/?id=${encodeURIComponent(id)}`;
@@ -61,13 +61,15 @@ function MeetingCard({ meeting }: { meeting: MeetingSummary }) {
           </p>
         </div>
         <span
-          className={`meeting-status status-${meeting.status ?? "scheduled"}`}
+          className={`meeting-status status-${meeting.deleting ? "deleting" : (meeting.status ?? "scheduled")}`}
         >
-          {meeting.status === "completed"
-            ? "Completed"
-            : meeting.status === "cancelled"
-              ? "Cancelled"
-              : "Scheduled"}
+          {meeting.deleting
+            ? "Deleting…"
+            : meeting.status === "completed"
+              ? "Completed"
+              : meeting.status === "cancelled"
+                ? "Cancelled"
+                : "Scheduled"}
         </span>
         <span className="meeting-card-arrow">
           <Icon name="arrow" size={18} />
@@ -86,7 +88,8 @@ export function MeetingsContent() {
   const [creating, setCreating] = useState(false);
   const [pending, setPending] = useState(false);
   const [created, setCreated] = useState<MeetingSummary | null>(null);
-  const [recordingError, setRecordingError] = useState("");
+  const [uploadStarted, setUploadStarted] = useState(false);
+  const startUpload = useStartUpload();
   const prepare = useCallback(async (signal: AbortSignal) => {
     const [data, users] = await Promise.all([
       fetchMeetings(signal),
@@ -97,24 +100,12 @@ export function MeetingsContent() {
       setDirectory(users);
     }
   }, []);
-  async function create(
-    meeting: MeetingInput,
-    recording: File | null,
-    onUploadProgress: (percent: number) => void,
-  ) {
+  async function create(meeting: MeetingInput, recording: File | null) {
     const data = await createMeeting(meeting);
-    // The meeting now exists, so an upload failure must not keep the form open
-    // and invite a second, duplicate create.
-    let uploadError = "";
-    if (recording) {
-      try {
-        await uploadRecording(data.meeting.id, recording, onUploadProgress);
-      } catch (error) {
-        uploadError =
-          error instanceof Error ? error.message : "Please try again.";
-      }
-    }
-    setRecordingError(uploadError);
+    // The recording uploads in the app-wide provider, so the user can keep
+    // working (or leave this page) while it finishes; its toast reports the result.
+    if (recording) startUpload(data.meeting, recording);
+    setUploadStarted(recording !== null);
     setMeetings((previous) =>
       [...previous, data.meeting].sort(
         (a, b) =>
@@ -141,19 +132,14 @@ export function MeetingsContent() {
           <SuccessNotice
             className="meeting-confirmation"
             title="Meeting created"
-            description={created.title}
+            description={
+              uploadStarted
+                ? `${created.title} · Its recording is uploading; you can keep using the app.`
+                : created.title
+            }
             action={{ href: meetingUrl(created.id), label: "View meeting" }}
-            onDismiss={() => {
-              setCreated(null);
-              setRecordingError("");
-            }}
+            onDismiss={() => setCreated(null)}
           />
-        )}
-        {created && recordingError && (
-          <p className="auth-alert meeting-confirmation" role="alert">
-            The recording didn&apos;t upload: {recordingError} You can upload it
-            from the meeting page.
-          </p>
         )}
         <section
           aria-labelledby="meeting-list-title"

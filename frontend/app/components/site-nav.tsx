@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { getCurrentUser, signOut } from "aws-amplify/auth";
 import { configureAuth } from "../lib/auth";
+import { useUploadsInProgress } from "./upload-provider";
 
 const links = [
   { href: "/", label: "Home" },
@@ -18,6 +19,7 @@ export function SiteNav() {
   const router = useRouter();
   const [signedIn, setSignedIn] = useState(false);
   const [pending, setPending] = useState(false);
+  const uploading = useUploadsInProgress();
   useEffect(() => {
     let active = true;
     async function check() {
@@ -38,6 +40,14 @@ export function SiteNav() {
   }, []);
   async function logout() {
     if (pending) return;
+    // Uploads survive navigation but need the session to finish.
+    if (
+      uploading &&
+      !window.confirm(
+        "A recording is still uploading. Signing out will stop it. Sign out anyway?",
+      )
+    )
+      return;
     setPending(true);
     try {
       await signOut();

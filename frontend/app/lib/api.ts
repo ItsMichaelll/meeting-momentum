@@ -111,6 +111,9 @@ export type MeetingSummary = {
   ownerId: string;
   canManage: boolean;
   status: MeetingStatus;
+  // True while a deletion is unfinished; the meeting is then read-only.
+  // Absent when the deployed API predates resumable deletion.
+  deleting?: boolean;
 };
 export type MeetingDetails = MeetingSummary & {
   description: string;

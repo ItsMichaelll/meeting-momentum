@@ -93,10 +93,15 @@ canManage }] }`.
   `ownerName`, `participants`, `decisions`, `actionItems`, and `canManage`.
   Action items include `assigneeName`.
 - `DELETE /meetings/{meetingId}` permanently deletes the meeting and its linked
-  database records in one transaction, and removes its recordings and transcript
-  files from S3. Only its owner can delete it; user profiles and other meetings
-  are retained. It returns `409` while a transcription is still running or while
-  reminders are scheduled.
+  database records, and removes its recordings and transcript files from S3.
+  Deletion is resumable: the meeting is first marked as deleting (`deleting:
+  true`; edits, participant changes, uploads, transcript actions and action-item
+  updates then return `409`), and each stored file is removed from S3 together
+  with its row. If storage fails partway, the call returns `503` and calling
+  `DELETE` again resumes. Only its owner can delete it; user profiles and other
+  meetings are retained. It returns `409` while a transcription is still running
+  (the API asks Transcribe for the job's status first, so a missed completion
+  event never blocks deletion) or while reminders are scheduled.
 - `POST /meetings/{meetingId}/recordings` (owner only) accepts `{ fileName,
 contentType: "video/mp4", sizeBytes }` for an `.mp4` up to 2 GB and returns
   `201 { recordingId, upload: { url, fields } }`. The browser posts the file
@@ -112,10 +117,17 @@ contentType: "video/mp4", sizeBytes }` for an `.mp4` up to 2 GB and returns
   bucket. EventBridge sends the job's completion or failure to the
   `momentum_transcription_events` Lambda (`TranscribeEvents.py`), which saves
   readable text such as `[00:01:05] Speaker 2: …`. Repeated events are ignored.
+  Each attempt's job name and output location are saved before the job starts,
+  so a lost start response is checked by name later instead of starting a
+  second, paid job.
   `transcript` is the newest attempt: `{ id, status, errorMessage, text, edited,
 reviewStatus, reviewedByName, reviewedAt }`, or `null` before one starts.
 - `POST /meetings/{meetingId}/recordings/{recordingId}/transcripts` (owner only)
-  starts a job when none exists or the last one failed; otherwise `409`.
+  starts a job when none exists or the last one failed. If the newest attempt is
+  still queued or processing, the API asks Transcribe for its status first: a
+  finished job's result is saved without starting another, a job AWS never
+  received is marked failed and a new one starts, and a running job returns
+  `409`. A finished transcript also returns `409`.
 - `PATCH /meetings/{meetingId}/transcripts/{transcriptId}` (owner only) accepts
   `{ text, approved }` for a finished transcript. The original Transcribe text
   is kept in `result_text`; edits go to `reviewed_text`. `approved: true` records

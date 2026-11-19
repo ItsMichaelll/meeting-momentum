@@ -30,18 +30,13 @@ export function MeetingForm({
   initial?: MeetingDetails;
   users: User[];
   ownerId: string;
-  onSave: (
-    meeting: MeetingInput,
-    recording: File | null,
-    onUploadProgress: (percent: number) => void,
-  ) => Promise<void>;
+  onSave: (meeting: MeetingInput, recording: File | null) => Promise<void>;
   onCancel: () => void;
   onPendingChange?: (pending: boolean) => void;
   submitLabel: string;
   allowRecording?: boolean;
 }) {
   const [recording, setRecording] = useState<File | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [title, setTitle] = useState(initial?.title ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
   const [agenda, setAgenda] = useState(initial?.agenda ?? "");
@@ -117,7 +112,6 @@ export function MeetingForm({
           participantIds: participants,
         },
         recording,
-        setUploadProgress,
       );
     } catch (err) {
       setError(
@@ -128,7 +122,6 @@ export function MeetingForm({
     } finally {
       busy.current = false;
       setPending(false);
-      setUploadProgress(null);
       onPendingChange?.(false);
     }
   }
@@ -225,7 +218,8 @@ export function MeetingForm({
               }
             />
             <p id="meeting-recording-hint" className="auth-hint">
-              MP4, up to 2 GB. It uploads after the meeting is created.
+              MP4, up to 2 GB. It uploads in the background after the meeting is
+              created, even if you leave this page.
             </p>
           </div>
         )}
@@ -286,16 +280,6 @@ export function MeetingForm({
           </div>
         </fieldset>
       </fieldset>
-      {uploadProgress !== null && (
-        <div className="recording-progress">
-          <progress
-            max={100}
-            value={uploadProgress}
-            aria-label="Recording upload progress"
-          />
-          <span role="status">Uploading recording… {uploadProgress}%</span>
-        </div>
-      )}
       {error && (
         <p className="auth-alert" role="alert">
           {error}
@@ -315,11 +299,7 @@ export function MeetingForm({
           className="button button-primary"
           disabled={pending}
         >
-          {pending
-            ? uploadProgress !== null
-              ? "Uploading…"
-              : "Saving…"
-            : submitLabel}
+          {pending ? "Saving…" : submitLabel}
         </button>
       </div>
     </form>

@@ -202,9 +202,90 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.delete_object.side_effect = RuntimeError("storage unavailable")
         with patch.object(self.handler, "_s3", return_value=storage):
-            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 500)
+            status, body = self.call("DELETE", f"/meetings/{MEETING}")
+        self.assertEqual(status, 503)
+        self.assertIn("try deleting it again", body["message"])
         self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 1)
         self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+        self.assertTrue(self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["deleting"])
+
+    def test_partial_storage_failure_resumes_without_losing_remaining_files(self):
+        first, second = (
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        )
+        with self.db, self.db.cursor() as cur:
+            for file_id in (first, second):
+                cur.execute(
+                    "INSERT INTO uploaded_files(id,meeting_id,uploaded_by,kind,original_name,content_type,s3_bucket,s3_key,upload_status) VALUES(%s,%s,%s,'recording','call.mp4','video/mp4','test-bucket',%s,'uploaded')",
+                    (file_id, MEETING, OWNER, file_id + ".mp4"),
+                )
+            # A finished transcript of the first recording, with S3 output.
+            cur.execute(
+                "INSERT INTO ai_results(meeting_id,requested_by,kind,service,input_file_id,external_job_id,processing_status,result_text,result_s3_bucket,result_s3_key) VALUES(%s,%s,'transcript','transcribe',%s,'mm-done','succeeded','Words.','out-bucket','out.json') RETURNING id",
+                (MEETING, OWNER, first),
+            )
+            transcript_id = cur.fetchone()[0]
+        storage = MagicMock()
+        # Objects are removed in (bucket, key) order: the transcript output,
+        # then the first recording; storage then fails on the second.
+        storage.delete_object.side_effect = [
+            None,
+            None,
+            RuntimeError("storage unavailable"),
+        ]
+        with (
+            patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 503)
+            # No record is dropped before cleanup succeeds, so the remaining
+            # file can never be orphaned; the meeting stays marked instead.
+            self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 2)
+            self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 1)
+            _, details = self.call("GET", f"/meetings/{MEETING}", "member")
+            self.assertTrue(details["meeting"]["deleting"])
+            _, listed = self.call("GET", "/meetings")
+            self.assertTrue(
+                next(m for m in listed["meetings"] if m["id"] == MEETING)["deleting"]
+            )
+            # The meeting is read-only while deletion is unfinished.
+            for method, path, subject, body in [
+                ("PATCH", f"/meetings/{MEETING}", "owner", {"title": "Renamed"}),
+                ("POST", f"/meetings/{MEETING}/participants", "owner", {"userId": OUTSIDER}),
+                ("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}", "owner", None),
+                ("PATCH", f"/meetings/{MEETING}/recordings/{second}", "owner", None),
+                ("POST", f"/meetings/{MEETING}/recordings/{second}/transcripts", "owner", None),
+                (
+                    "PATCH",
+                    f"/meetings/{MEETING}/transcripts/{transcript_id}",
+                    "owner",
+                    {"text": "Edited.", "approved": True},
+                ),
+                ("PATCH", f"/action-items/{ITEM}", "member", {"status": "completed"}),
+            ]:
+                with self.subTest(method=method, path=path):
+                    self.assertEqual(self.call(method, path, subject, body)[0], 409)
+            self.assertEqual(self.start_upload()[0], 409)
+            storage.generate_presigned_post.assert_not_called()
+            self.assertEqual(
+                self.scalar("SELECT title FROM meetings WHERE id = %s", (MEETING,)),
+                "Our meeting",
+            )
+            # Retrying repeats cleanup (already-removed objects succeed) and
+            # only then removes the records.
+            storage.delete_object.side_effect = None
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        keys = [first + ".mp4", second + ".mp4"]
+        self.assertEqual(
+            [c.kwargs["Key"] for c in storage.delete_object.call_args_list],
+            ["out.json", *keys, "out.json", *keys],
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 1)
+        self.assertEqual(self.call("GET", f"/meetings/{MEETING}")[0], 404)
 
     def start_upload(self, subject="owner", **overrides):
         body = {"fileName": "Weekly sync.mp4", "contentType": "video/mp4"}
