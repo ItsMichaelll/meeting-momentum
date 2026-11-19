@@ -25,6 +25,11 @@ MAX_RECORDING_BYTES = 2 * 1024**3
 UPLOAD_FORM_SECONDS = 15 * 60
 # Several hours of speech; far below API Gateway's request size limit.
 MAX_TRANSCRIPT_CHARS = 500_000
+MAX_REASON_CHARS = 500
+# A new attempt's start request may still be in flight for this long, so its
+# job can't yet be looked up; checking sooner could start a duplicate job.
+TRANSCRIPTION_START_GRACE = "1 minute"
+START_FAILED_MESSAGE = "Transcription couldn't start. Please try again."
 
 
 def _transcribe():
@@ -361,11 +366,145 @@ def _meeting_details(cur, meeting, user_id):
     return response(200, {"meeting": meeting})
 
 
+def _clock(seconds):
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        total = 0
+    return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
+
+
+def _speaker(label):
+    # Transcribe numbers speakers from spk_0; people expect Speaker 1.
+    if isinstance(label, str) and label.startswith("spk_"):
+        try:
+            return f"Speaker {int(label[4:]) + 1}: "
+        except ValueError:
+            pass
+    return f"{label}: " if isinstance(label, str) and label else ""
+
+
+def transcript_text(output):
+    """Readable text with timestamps and speakers when Transcribe provides them."""
+    results = output.get("results") or {}
+    lines = []
+    for segment in results.get("audio_segments") or []:
+        text = (segment.get("transcript") or "").strip()
+        if text:
+            lines.append(
+                f"[{_clock(segment.get('start_time'))}] "
+                f"{_speaker(segment.get('speaker_label'))}{text}"
+            )
+    if lines:
+        return "\n".join(lines)
+    return " ".join(
+        (item.get("transcript") or "").strip()
+        for item in results.get("transcripts") or []
+    ).strip()
+
+
+def _settle_transcription(cur, attempt, job_status, failure_reason=""):
+    """Save a finished job's outcome; `attempt` is its locked ai_results row."""
+    if job_status == "COMPLETED":
+        stored = _s3().get_object(
+            Bucket=attempt["result_s3_bucket"], Key=attempt["result_s3_key"]
+        )
+        text = transcript_text(json.loads(stored["Body"].read()))
+        if text:
+            cur.execute(
+                """UPDATE ai_results SET processing_status = 'succeeded',
+                    result_text = %s WHERE id = %s""",
+                (text, attempt["id"]),
+            )
+            return
+        message = "No speech was detected in this recording."
+    else:
+        reason = (failure_reason or "").strip()
+        message = (
+            f"Transcription failed: {reason}"[:MAX_REASON_CHARS]
+            if reason
+            else "Transcription failed. Please try again."
+        )
+    cur.execute(
+        """UPDATE ai_results SET processing_status = 'failed',
+            error_message = %s WHERE id = %s""",
+        (message, attempt["id"]),
+    )
+
+
+UNFINISHED_ATTEMPT_COLUMNS = """id, processing_status, external_job_id,
+    result_s3_bucket, result_s3_key,
+    (processing_status = 'queued'
+        AND created_at > now() - interval '%s') AS starting""" % TRANSCRIPTION_START_GRACE
+
+
+def _check_transcription(cur, attempt):
+    """Ask Transcribe about an unfinished attempt, in case its completion event
+    was missed or its start response was lost.
+
+    Returns "running", "settled" (finished; outcome saved) or "missing" (AWS
+    never accepted it; marked failed). Never starts a job.
+    """
+    if attempt["starting"]:
+        return "running"
+    try:
+        job = _transcribe().get_transcription_job(
+            TranscriptionJobName=attempt["external_job_id"]
+        )["TranscriptionJob"]
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "NotFoundException":
+            logger.warning("Transcription status check failed (%s)", type(error).__name__)
+            raise ApiError(
+                503, "We couldn't check this transcription's status. Please try again."
+            ) from None
+        cur.execute(
+            """UPDATE ai_results SET processing_status = 'failed', error_message = %s
+                WHERE id = %s""",
+            (START_FAILED_MESSAGE, attempt["id"]),
+        )
+        return "missing"
+    except BotoCoreError as error:
+        logger.warning("Transcription status check failed (%s)", type(error).__name__)
+        raise ApiError(
+            503, "We couldn't check this transcription's status. Please try again."
+        ) from None
+    status = job.get("TranscriptionJobStatus")
+    if status in ("COMPLETED", "FAILED"):
+        _settle_transcription(cur, attempt, status, job.get("FailureReason") or "")
+        return "settled"
+    if attempt["processing_status"] == "queued":
+        # AWS did accept the start request whose response was lost.
+        cur.execute(
+            "UPDATE ai_results SET processing_status = 'processing' WHERE id = %s",
+            (attempt["id"],),
+        )
+    return "running"
+
+
 def _start_transcription(cur, meeting_id, recording, user_id):
     result_id = str(uuid4())
     job_name = f"mm-{result_id}"
     output_bucket = os.environ["TRANSCRIPT_BUCKET"]
     output_key = f"meetings/{meeting_id}/transcripts/{result_id}.json"
+    # Save the attempt and commit before calling AWS. If the response is lost
+    # (timeout, dropped connection), this job name is how a later check learns
+    # whether AWS accepted it, instead of starting a second paid job.
+    cur.execute(
+        """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
+            input_file_id, external_job_id, processing_status, result_s3_bucket,
+            result_s3_key)
+            VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, %s, 'queued', %s, %s)""",
+        (
+            result_id,
+            meeting_id,
+            user_id,
+            recording["id"],
+            job_name,
+            output_bucket,
+            output_key,
+        ),
+    )
+    cur.connection.commit()
     try:
         _transcribe().start_transcription_job(
             TranscriptionJobName=job_name,
@@ -382,36 +521,31 @@ def _start_transcription(cur, meeting_id, recording, user_id):
                 "MaxSpeakerLabels": 10,
             },
         )
-    except (ClientError, BotoCoreError) as error:
-        # Keep the upload; the owner can retry from the meeting page.
-        logger.error("Transcription job did not start (%s)", type(error).__name__)
-        cur.execute(
-            """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
-                input_file_id, processing_status, error_message)
-                VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, 'failed', %s)""",
-            (
-                result_id,
-                meeting_id,
-                user_id,
-                recording["id"],
-                "Transcription couldn't start. Please try again.",
-            ),
+    except ClientError as error:
+        # ConflictException means a job with this name exists: botocore's own
+        # retry found the job an earlier, timed-out attempt had started.
+        if error.response.get("Error", {}).get("Code") != "ConflictException":
+            # AWS answered and refused, so no job exists. Keep the upload;
+            # the owner can retry from the meeting page.
+            logger.error("Transcription job did not start (%s)", "ClientError")
+            cur.execute(
+                """UPDATE ai_results SET processing_status = 'failed',
+                    error_message = %s WHERE id = %s AND processing_status = 'queued'""",
+                (START_FAILED_MESSAGE, result_id),
+            )
+            return
+    except BotoCoreError as error:
+        # AWS may have accepted the job before the response was lost. Leave the
+        # attempt queued; its completion event or a status check settles it.
+        logger.warning(
+            "Transcription start outcome unknown (%s)", type(error).__name__
         )
         return
+    # The completion event may already have settled a very short job.
     cur.execute(
-        """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
-            input_file_id, external_job_id, processing_status, result_s3_bucket,
-            result_s3_key)
-            VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, %s, 'processing', %s, %s)""",
-        (
-            result_id,
-            meeting_id,
-            user_id,
-            recording["id"],
-            job_name,
-            output_bucket,
-            output_key,
-        ),
+        """UPDATE ai_results SET processing_status = 'processing'
+            WHERE id = %s AND processing_status = 'queued'""",
+        (result_id,),
     )
 
 
@@ -427,16 +561,23 @@ def _retry_transcription(cur, meeting, file_id, user_id):
     if not recording:
         raise ApiError(404, "Recording not found.")
     cur.execute(
-        """SELECT processing_status FROM ai_results
+        f"""SELECT {UNFINISHED_ATTEMPT_COLUMNS} FROM ai_results
             WHERE input_file_id = %s AND kind = 'transcript'
-            ORDER BY created_at DESC, id DESC LIMIT 1""",
+            ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE""",
         (recording["id"],),
     )
     latest = cur.fetchone()
-    if latest and latest["processing_status"] != "failed":
-        raise ApiError(
-            409, "This recording already has a transcript or one in progress."
-        )
+    if latest and latest["processing_status"] == "succeeded":
+        raise ApiError(409, "This recording already has a transcript.")
+    if latest and latest["processing_status"] in ("queued", "processing"):
+        # The completion event may have been missed, so ask AWS before
+        # rejecting; a finished job is saved, never transcribed again.
+        outcome = _check_transcription(cur, latest)
+        if outcome == "running":
+            cur.connection.commit()  # Keep a queued -> processing correction.
+            raise ApiError(409, "This recording's transcription is still in progress.")
+        if outcome == "settled":
+            return _meeting_details(cur, meeting, user_id)
     _start_transcription(cur, meeting["id"], recording, user_id)
     return _meeting_details(cur, meeting, user_id)
 
@@ -654,18 +795,24 @@ def _delete_meeting(cur, meeting):
     # Recordings and finished transcripts are removed below. A running job would
     # write its output after the meeting is gone, and schedules need their own cleanup.
     cur.execute(
-        """SELECT EXISTS(SELECT 1 FROM ai_results WHERE meeting_id = %s
-            AND external_job_id IS NOT NULL
-            AND processing_status IN ('queued', 'processing')) AS running,
-        EXISTS(SELECT 1 FROM reminders r JOIN action_items a ON a.id = r.action_item_id
-            WHERE a.meeting_id = %s AND r.scheduler_name IS NOT NULL) AS scheduled""",
-        (meeting_id, meeting_id),
+        f"""SELECT {UNFINISHED_ATTEMPT_COLUMNS} FROM ai_results
+            WHERE meeting_id = %s AND kind = 'transcript'
+                AND processing_status IN ('queued', 'processing') FOR UPDATE""",
+        (meeting_id,),
+    )
+    # A missed completion event must not block deletion forever.
+    for attempt in cur.fetchall():
+        if _check_transcription(cur, attempt) == "running":
+            raise ApiError(
+                409, "Wait for transcription to finish before deleting this meeting."
+            )
+    cur.execute(
+        """SELECT EXISTS(SELECT 1 FROM reminders r JOIN action_items a
+            ON a.id = r.action_item_id WHERE a.meeting_id = %s
+            AND r.scheduler_name IS NOT NULL) AS scheduled""",
+        (meeting_id,),
     )
     linked = cur.fetchone()
-    if linked["running"]:
-        raise ApiError(
-            409, "Wait for transcription to finish before deleting this meeting."
-        )
     if linked["scheduled"]:
         raise ApiError(
             409, "Remove scheduled reminders before deleting this meeting."

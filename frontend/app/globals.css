@@ -1986,7 +1986,10 @@ svg {
 }
 .transcript-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
+  gap: 12px;
 }
 .auth-field input[type="file"] {
   min-height: 0;

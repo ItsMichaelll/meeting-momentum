@@ -480,6 +480,204 @@ class ApiPermissionTests(unittest.TestCase):
             {"updated": False},
         )
 
+    def job_status(self, status, reason=None):
+        transcriber = MagicMock()
+        job = {"TranscriptionJobStatus": status}
+        if reason:
+            job["FailureReason"] = reason
+        transcriber.get_transcription_job.return_value = {"TranscriptionJob": job}
+        return transcriber
+
+    def age_attempts(self):
+        # Move attempts past the grace period for in-flight start requests.
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_results SET created_at = now() - interval '5 minutes'"
+            )
+
+    def retry(self, recording_id, transcriber, storage=None):
+        path = f"/meetings/{MEETING}/recordings/{recording_id}/transcripts"
+        with (
+            patch.dict(os.environ, self.AWS_ENV),
+            patch.object(self.handler, "_s3", return_value=storage or MagicMock()),
+            patch.object(self.handler, "_transcribe", return_value=transcriber),
+        ):
+            return self.call("POST", path)
+
+    def test_lost_start_response_after_aws_accepts_never_starts_second_job(self):
+        from botocore.exceptions import ReadTimeoutError
+
+        # AWS accepts the job, but the response times out on the way back.
+        transcriber = self.job_status("IN_PROGRESS")
+        transcriber.start_transcription_job.side_effect = ReadTimeoutError(
+            endpoint_url="https://transcribe.example"
+        )
+        recording_id, meeting = self.upload(transcriber)
+        attempt = meeting["recordings"][0]["transcript"]
+        self.assertEqual(attempt["status"], "queued")
+        # The job name and output location were saved before the call.
+        job_name = transcriber.start_transcription_job.call_args.kwargs[
+            "TranscriptionJobName"
+        ]
+        self.assertEqual(
+            self.scalar(
+                "SELECT external_job_id || ' ' || result_s3_key FROM ai_results"
+            ),
+            f"{job_name} meetings/{MEETING}/transcripts/{attempt['id']}.json",
+        )
+        # While the start may still be in flight, a retry neither checks nor starts.
+        self.assertEqual(self.retry(recording_id, transcriber)[0], 409)
+        transcriber.get_transcription_job.assert_not_called()
+        # Later, the same job name shows AWS accepted it: still no second job.
+        self.age_attempts()
+        status, body = self.retry(recording_id, transcriber)
+        self.assertEqual(status, 409)
+        self.assertIn("still in progress", body["message"])
+        transcriber.get_transcription_job.assert_called_once_with(
+            TranscriptionJobName=job_name
+        )
+        transcriber.start_transcription_job.assert_called_once()
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 1)
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results"), "processing"
+        )
+        # The completion event still saves the result.
+        storage = MagicMock()
+        storage.get_object.return_value = {
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": "Hi."}]}}).encode()
+            )
+        }
+        self.assertEqual(
+            self.run_event(self.finish_event(job_name), storage), {"updated": True}
+        )
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results"), "succeeded"
+        )
+
+    def test_completion_event_settles_attempt_whose_start_response_was_lost(self):
+        from botocore.exceptions import ConnectTimeoutError
+
+        transcriber = MagicMock()
+        transcriber.start_transcription_job.side_effect = ConnectTimeoutError(
+            endpoint_url="https://transcribe.example"
+        )
+        _, meeting = self.upload(transcriber)
+        attempt_id = meeting["recordings"][0]["transcript"]["id"]
+        failed = self.job_status("FAILED", "Unsupported media.")
+        self.assertEqual(
+            self.run_event(self.finish_event("mm-" + attempt_id, "FAILED"), transcriber=failed),
+            {"updated": True},
+        )
+        self.assertEqual(
+            self.scalar("SELECT error_message FROM ai_results"),
+            "Transcription failed: Unsupported media.",
+        )
+
+    def test_start_aws_never_received_can_be_retried(self):
+        from botocore.exceptions import ClientError, ReadTimeoutError
+
+        transcriber = MagicMock()
+        transcriber.start_transcription_job.side_effect = [
+            ReadTimeoutError(endpoint_url="https://transcribe.example"),
+            None,
+        ]
+        transcriber.get_transcription_job.side_effect = ClientError(
+            {"Error": {"Code": "NotFoundException"}}, "GetTranscriptionJob"
+        )
+        recording_id, meeting = self.upload(transcriber)
+        lost_id = meeting["recordings"][0]["transcript"]["id"]
+        self.age_attempts()
+        status, data = self.retry(recording_id, transcriber)
+        self.assertEqual(status, 200)
+        retried = data["meeting"]["recordings"][0]["transcript"]
+        self.assertNotEqual(retried["id"], lost_id)
+        self.assertEqual(retried["status"], "processing")
+        self.assertEqual(transcriber.start_transcription_job.call_count, 2)
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results WHERE id = %s", (lost_id,)),
+            "failed",
+        )
+
+    def test_retried_start_finding_existing_job_counts_as_started(self):
+        from botocore.exceptions import ClientError
+
+        transcriber = MagicMock()
+        transcriber.start_transcription_job.side_effect = ClientError(
+            {"Error": {"Code": "ConflictException"}}, "StartTranscriptionJob"
+        )
+        _, meeting = self.upload(transcriber)
+        self.assertEqual(meeting["recordings"][0]["transcript"]["status"], "processing")
+
+    def test_missed_completion_event_is_recovered_without_new_job(self):
+        transcriber = MagicMock()
+        recording_id, meeting = self.upload(transcriber)
+        attempt_id = meeting["recordings"][0]["transcript"]["id"]
+        # No completion event arrives; AWS finished the job meanwhile.
+        finished = self.job_status("COMPLETED")
+        storage = MagicMock()
+        storage.get_object.return_value = {
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+            )
+        }
+        status, data = self.retry(recording_id, finished, storage)
+        self.assertEqual(status, 200)
+        recovered = data["meeting"]["recordings"][0]["transcript"]
+        self.assertEqual(recovered["id"], attempt_id)
+        self.assertEqual(recovered["status"], "succeeded")
+        self.assertEqual(recovered["text"], "Done.")
+        storage.get_object.assert_called_once_with(
+            Bucket="transcript-bucket",
+            Key=f"meetings/{MEETING}/transcripts/{attempt_id}.json",
+        )
+        finished.start_transcription_job.assert_not_called()
+        self.assertEqual(self.retry(recording_id, finished)[0], 409)
+        # A job that failed while its event was missed is marked failed, also
+        # without starting another; the owner can then retry deliberately.
+        second_id, second = self.upload(MagicMock())
+        failed = self.job_status("FAILED", "Unsupported media.")
+        status, data = self.retry(second_id, failed)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            data["meeting"]["recordings"][1]["transcript"]["errorMessage"],
+            "Transcription failed: Unsupported media.",
+        )
+        failed.start_transcription_job.assert_not_called()
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 2)
+
+    def test_missed_completion_event_does_not_block_deletion(self):
+        self.upload(MagicMock())
+        storage = MagicMock()
+        storage.get_object.return_value = {
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+            )
+        }
+        with (
+            patch.object(self.handler, "_s3", return_value=storage),
+            patch.object(
+                self.handler, "_transcribe", return_value=self.job_status("COMPLETED")
+            ),
+        ):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 1)
+
+    def test_status_check_failure_never_starts_a_job(self):
+        from botocore.exceptions import EndpointConnectionError
+
+        recording_id, _ = self.upload(MagicMock())
+        unreachable = MagicMock()
+        unreachable.get_transcription_job.side_effect = EndpointConnectionError(
+            endpoint_url="https://transcribe.example"
+        )
+        self.assertEqual(self.retry(recording_id, unreachable)[0], 503)
+        unreachable.start_transcription_job.assert_not_called()
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results"), "processing"
+        )
+
     def test_owner_edits_and_approves_while_original_is_kept(self):
         _, transcript_id = self.add_transcript()
         path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
@@ -527,7 +725,10 @@ class ApiPermissionTests(unittest.TestCase):
     def test_deletion_waits_for_transcription_then_removes_output(self):
         _, transcript_id = self.add_transcript(status="processing")
         recording_key = self.scalar("SELECT s3_key FROM uploaded_files")
-        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
+        with patch.object(
+            self.handler, "_transcribe", return_value=self.job_status("IN_PROGRESS")
+        ):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
         with self.db, self.db.cursor() as cur:
             cur.execute(
                 "UPDATE ai_results SET processing_status='succeeded', result_text='Done.' WHERE id=%s",
