@@ -13,3 +13,7 @@ variable "private_subnet_2_id" {
 variable "name" {
   type = string
 }
+
+variable "aws_region" {
+  type = string
+}

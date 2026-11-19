@@ -27,6 +27,8 @@ CREATE TABLE meetings (
     ends_at timestamptz,
     status text NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'completed', 'cancelled')),
     archived_at timestamptz,
+    -- Set once deletion begins; the meeting is read-only until cleanup finishes.
+    deletion_started_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     CHECK (ends_at IS NULL OR ends_at > starts_at)

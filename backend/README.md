@@ -93,9 +93,20 @@ canManage }] }`.
   `ownerName`, `participants`, `decisions`, `actionItems`, and `canManage`.
   Action items include `assigneeName`.
 - `DELETE /meetings/{meetingId}` permanently deletes the meeting and its linked
-  database records in one transaction. Only its owner can delete it; user profiles
-  and other meetings are retained. Meetings with linked uploads, external AI jobs,
-  or scheduled reminders return `409` until those external resources are removed.
+  database records in one transaction, and removes its recordings from the media
+  bucket. Only its owner can delete it; user profiles and other meetings are
+  retained. Meetings with external AI jobs or scheduled reminders return `409`
+  until those external resources are removed.
+- `POST /meetings/{meetingId}/recordings` (owner only) accepts `{ fileName,
+contentType: "video/mp4", sizeBytes }` for an `.mp4` up to 2 GB and returns
+  `201 { recordingId, upload: { url, fields } }`. The browser posts the file
+  directly to the private media bucket with those form fields within 15 minutes;
+  S3 rejects any other content type or size.
+- `PATCH /meetings/{meetingId}/recordings/{recordingId}` (owner only) confirms the
+  object exists in S3, marks it uploaded and returns full `{ meeting }` details.
+  Returns `409` if the file has not arrived yet. Meeting details include
+  `recordings: [{ id, fileName, sizeBytes, uploadedByName, uploadedAt }]`, listing
+  confirmed uploads only.
 - `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
   `startsAt`, `endsAt`, `participantIds`, and `status` (`scheduled`, `completed`,
   `cancelled`). A supplied participant list replaces membership atomically with

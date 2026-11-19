@@ -6,6 +6,14 @@ module "s3_frontend" {
   name   = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
 }
 
+module "s3_media" {
+  source = "./modules/s3-media"
+  name   = "${var.project_name}-${var.environment}-media-${data.aws_caller_identity.current.account_id}"
+
+  # The deployed site, plus the local dev server described in frontend/README.md.
+  allowed_origins = [module.s3_frontend.website_url, "http://localhost:3000"]
+}
+
 module "transcribe" {
   source = "./modules/transcribe"
 
@@ -57,6 +65,8 @@ module "lambda" {
   db_secret_arn       = module.database.secret_arn
   execution_role_arn  = module.lambda_execution.role_arn
   execution_role_name = module.lambda_execution.role_name
+  media_bucket_name   = module.s3_media.bucket_id
+  media_bucket_arn    = module.s3_media.bucket_arn
 }
 
 resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {

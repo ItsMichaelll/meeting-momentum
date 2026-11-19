@@ -57,3 +57,12 @@ variable "execution_role_arn" {
 variable "execution_role_name" {
   type = string
 }
+
+variable "media_bucket_name" {
+  description = "Bucket that stores uploaded meeting recordings."
+  type        = string
+}
+
+variable "media_bucket_arn" {
+  type = string
+}

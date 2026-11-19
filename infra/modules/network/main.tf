@@ -17,6 +17,7 @@ module "routing" {
   private_subnet_1_id = module.subnets.private_subnet_1_id
   private_subnet_2_id = module.subnets.private_subnet_2_id
   name                = var.name
+  aws_region          = var.aws_region
 }
 
 module "security" {
