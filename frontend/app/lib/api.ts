@@ -145,6 +145,20 @@ export type Recording = {
   sizeBytes: number;
   uploadedByName: string;
   uploadedAt: string;
+  // Newest transcription attempt; null before one starts. Absent when the
+  // deployed API predates transcription.
+  transcript?: Transcript | null;
+};
+export type Transcript = {
+  id: string;
+  status: "queued" | "processing" | "succeeded" | "failed";
+  errorMessage: string | null;
+  // The reviewed text when edited, otherwise the original Transcribe output.
+  text: string | null;
+  edited: boolean;
+  reviewStatus: "pending" | "approved" | "rejected";
+  reviewedByName: string | null;
+  reviewedAt: string | null;
 };
 export type MeetingInput = {
   title: string;
@@ -251,4 +265,28 @@ export async function uploadRecording(
   return request(`${path}/${encodeURIComponent(started.recordingId)}`, {
     method: "PATCH",
   });
+}
+
+// Starts a transcription when none exists or the last attempt failed.
+export function retryTranscription(
+  meetingId: string,
+  recordingId: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(
+    `/meetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}/transcripts`,
+    { method: "POST" },
+  );
+}
+
+// Saving without approval clears any earlier approval.
+export function saveTranscript(
+  meetingId: string,
+  transcriptId: string,
+  text: string,
+  approved: boolean,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(
+    `/meetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}`,
+    { method: "PATCH", body: JSON.stringify({ text, approved }) },
+  );
 }

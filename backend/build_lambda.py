@@ -39,6 +39,9 @@ def main():
         shutil.copy2(backend / "Handler.py", Path(staging) / "Handler.py")
         shutil.copy2(backend / "InitSchema.py", Path(staging) / "InitSchema.py")
         shutil.copy2(backend / "VerifySeed.py", Path(staging) / "VerifySeed.py")
+        shutil.copy2(
+            backend / "TranscribeEvents.py", Path(staging) / "TranscribeEvents.py"
+        )
         shutil.copy2(backend / "db" / "schema.sql", Path(staging) / "schema.sql")
         shutil.copy2(backend / "db" / "seed.sql", Path(staging) / "seed.sql")
 

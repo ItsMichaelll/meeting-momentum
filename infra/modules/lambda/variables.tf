@@ -66,3 +66,17 @@ variable "media_bucket_name" {
 variable "media_bucket_arn" {
   type = string
 }
+
+variable "transcript_bucket_name" {
+  description = "Bucket where Amazon Transcribe writes transcript JSON."
+  type        = string
+}
+
+variable "transcript_bucket_arn" {
+  type = string
+}
+
+variable "transcribe_vocabulary_name" {
+  description = "Custom vocabulary applied to transcription jobs."
+  type        = string
+}
