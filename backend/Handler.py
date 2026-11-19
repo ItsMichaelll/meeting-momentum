@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 # Amazon Transcribe accepts media files up to 2 GB.
 MAX_RECORDING_BYTES = 2 * 1024**3
 UPLOAD_FORM_SECONDS = 15 * 60
+DELETING_MESSAGE = "This meeting is being deleted and can't be changed."
 
 
 def _s3():
@@ -108,7 +109,8 @@ PROFILE_COLUMNS = '''id, display_name AS "displayName", email,
     user_type AS "userType", notification_email AS "notificationEmail",
     notifications_enabled AS "notificationsEnabled"'''
 MEETING_COLUMNS = """m.id, m.owner_id AS "ownerId", m.title, m.description,
-    m.agenda, m.notes, m.starts_at AS "startsAt", m.ends_at AS "endsAt", m.status"""
+    m.agenda, m.notes, m.starts_at AS "startsAt", m.ends_at AS "endsAt", m.status,
+    (m.deletion_started_at IS NOT NULL) AS deleting"""
 ACTION_COLUMNS = '''a.id, a.meeting_id AS "meetingId", a.assignee_id AS "assigneeId",
     a.description, a.due_at AS "dueAt", a.status, a.progress_notes AS "progressNotes",
     a.completed_at AS "completedAt"'''
@@ -179,7 +181,7 @@ def _timestamp(value, label):
         ) from None
 
 
-def _meeting(cur, meeting_id, user_id, owner_only=False, lock=False):
+def _meeting(cur, meeting_id, user_id, owner_only=False, lock=False, editing=False):
     cur.execute(
         f"""SELECT {MEETING_COLUMNS},
                 (m.owner_id = %s) AS "canManage",
@@ -193,6 +195,8 @@ def _meeting(cur, meeting_id, user_id, owner_only=False, lock=False):
         raise ApiError(404, "Meeting not found or you don't have access.")
     if owner_only and not meeting["canManage"]:
         raise ApiError(403, "Only this meeting's owner can make that change.")
+    if editing and meeting["deleting"]:
+        raise ApiError(409, DELETING_MESSAGE)
     meeting = dict(meeting)
     meeting.pop("member")
     return meeting
@@ -467,7 +471,8 @@ def _participants(cur, event, method, meeting, user_id=None):
 
 def _update_action(cur, event, item_id, profile):
     cur.execute(
-        f"""SELECT {ACTION_COLUMNS}, m.owner_id AS "ownerId"
+        f"""SELECT {ACTION_COLUMNS}, m.owner_id AS "ownerId",
+                (m.deletion_started_at IS NOT NULL) AS "meetingDeleting"
             FROM action_items a JOIN meetings m ON m.id = a.meeting_id
             WHERE a.id = %s FOR UPDATE OF a""",
         (_uuid(item_id),),
@@ -475,6 +480,8 @@ def _update_action(cur, event, item_id, profile):
     item = cur.fetchone()
     if not item or profile["id"] not in (item["assigneeId"], item["ownerId"]):
         raise ApiError(404, "Action item not found or you don't have access.")
+    if item["meetingDeleting"]:
+        raise ApiError(409, DELETING_MESSAGE)
     if profile["id"] != item["assigneeId"]:
         raise ApiError(403, "Only the assignee can update this item's progress.")
     data = _body(event, {"status", "progressNotes"})
@@ -497,6 +504,12 @@ def _update_action(cur, event, item_id, profile):
 
 
 def _delete_meeting(cur, meeting):
+    """Delete a meeting in resumable steps.
+
+    S3 deletions can't be rolled back, so each one is committed together with
+    removing its database row. If storage fails partway, the meeting stays
+    marked as deleting (read-only) and calling DELETE again resumes cleanup.
+    """
     meeting_id = meeting["id"]
     # External resources need their own cleanup before their database links vanish.
     # Recordings are removed below; AI jobs and schedules need their own cleanup.
@@ -512,6 +525,32 @@ def _delete_meeting(cur, meeting):
             409, "Remove linked AI jobs and scheduled reminders before deleting this meeting."
         )
     cur.execute(
+        """UPDATE meetings SET deletion_started_at = COALESCE(deletion_started_at, now())
+            WHERE id = %s""",
+        (meeting_id,),
+    )
+    # Commit the mark (and release the meeting lock) before touching storage,
+    # so the meeting stays read-only even if this request fails from here on.
+    cur.connection.commit()
+    cur.execute(
+        "SELECT id, s3_bucket, s3_key FROM uploaded_files WHERE meeting_id = %s ORDER BY id",
+        (meeting_id,),
+    )
+    for stored in cur.fetchall():
+        try:
+            # Succeeds when the object is already gone, so retries are safe.
+            _s3().delete_object(Bucket=stored["s3_bucket"], Key=stored["s3_key"])
+        except Exception as error:  # noqa: BLE001 - Report a retryable failure.
+            logger.warning("Recording cleanup failed (%s)", type(error).__name__)
+            raise ApiError(
+                503,
+                "Some recordings couldn't be removed yet. The meeting is marked as "
+                "deleting; try deleting it again.",
+            ) from None
+        cur.execute("DELETE FROM uploaded_files WHERE id = %s", (stored["id"],))
+        cur.connection.commit()
+    _meeting(cur, meeting_id, meeting["ownerId"], owner_only=True, lock=True)
+    cur.execute(
         "DELETE FROM reminders WHERE action_item_id IN (SELECT id FROM action_items WHERE meeting_id = %s)",
         (meeting_id,),
     )
@@ -522,18 +561,14 @@ def _delete_meeting(cur, meeting):
         (meeting_id,),
     )
     cur.execute("DELETE FROM ai_results WHERE meeting_id = %s", (meeting_id,))
-    cur.execute(
-        "DELETE FROM uploaded_files WHERE meeting_id = %s RETURNING s3_bucket, s3_key",
-        (meeting_id,),
-    )
-    stored_files = cur.fetchall()
+    # Uploads can't start once the meeting is marked, so storage is now empty
+    # unless an earlier step failed; never drop a row whose object may remain.
+    cur.execute("SELECT 1 FROM uploaded_files WHERE meeting_id = %s LIMIT 1", (meeting_id,))
+    if cur.fetchone():
+        raise ApiError(409, "Recording cleanup is still running. Try deleting again.")
     cur.execute("DELETE FROM decisions WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meeting_participants WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
-    # Delete stored bytes last: a database failure above rolls back with the
-    # recordings intact, and an S3 failure here rolls the database back too.
-    for stored in stored_files:
-        _s3().delete_object(Bucket=stored["s3_bucket"], Key=stored["s3_key"])
     return response(200, {"message": "Meeting deleted."})
 
 
@@ -563,7 +598,8 @@ def _dispatch(cur, event, method, path, profile):
         if method == "GET":
             cur.execute(
                 """SELECT m.id, m.title, m.starts_at AS "startsAt", m.ends_at AS "endsAt",
-                    m.owner_id AS "ownerId", m.status, (m.owner_id = %s) AS "canManage"
+                    m.owner_id AS "ownerId", m.status, (m.owner_id = %s) AS "canManage",
+                    (m.deletion_started_at IS NOT NULL) AS deleting
                     FROM meetings m WHERE m.owner_id = %s OR EXISTS (
                         SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.user_id = %s)
                     ORDER BY m.starts_at DESC, m.id""",
@@ -581,12 +617,17 @@ def _dispatch(cur, event, method, path, profile):
     elif (match := re.fullmatch(r"/action-items/([^/]+)", path)) and method == "PATCH":
         return _update_action(cur, event, match[1], profile)
     elif match := re.fullmatch(r"/meetings/([^/]+)/recordings(?:/([^/]+))?", path):
-        # Like notes, recordings are managed only by the meeting's owner.
+        # Like notes, recordings are managed only by the meeting's owner. The
+        # lock orders uploads after (and so rejects them during) deletion.
         if match[2] is None and method == "POST":
-            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
             return _start_recording_upload(cur, event, meeting, user_id)
         if match[2] is not None and method == "PATCH":
-            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
             return _finish_recording_upload(cur, meeting, match[2], user_id)
     elif match := re.fullmatch(
         r"/meetings/([^/]+)(?:/participants(?:/([^/]+))?)?", path
@@ -599,6 +640,7 @@ def _dispatch(cur, event, method, path, profile):
                 user_id,
                 owner_only=method != "GET",
                 lock=method != "GET",
+                editing=method == "PATCH",
             )
             if method == "DELETE":
                 return _delete_meeting(cur, meeting)
@@ -610,7 +652,9 @@ def _dispatch(cur, event, method, path, profile):
         if (len(parts) == 4 and method == "POST") or (
             len(parts) == 5 and method == "DELETE"
         ):
-            meeting = _meeting(cur, match[1], user_id, owner_only=True, lock=True)
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
             return _participants(cur, event, method, meeting, match[2])
     raise ApiError(404, "Endpoint not found.")
 

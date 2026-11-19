@@ -1,11 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import {
-  recordingProblem,
-  uploadRecording,
-  type MeetingDetails,
-} from "../lib/api";
+import { useRef, useState } from "react";
+import { recordingProblem, type MeetingDetails } from "../lib/api";
+import { useMeetingUploads } from "./upload-provider";
 
 export function formatBytes(bytes: number) {
   const units = ["bytes", "KB", "MB", "GB"];
@@ -31,44 +28,30 @@ export function MeetingRecordings({
   meeting: MeetingDetails;
   onChange: (meeting: MeetingDetails) => void;
 }) {
-  const [progress, setProgress] = useState<number | null>(null);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [fileError, setFileError] = useState("");
   const input = useRef<HTMLInputElement>(null);
-  const uploading = progress !== null;
   const recordings = meeting.recordings ?? [];
+  // Uploads run in the app-wide provider, so they continue if the user leaves
+  // this page; finished uploads update the meeting while it is open.
+  const { uploads, start } = useMeetingUploads(meeting.id, (upload) => {
+    if (upload.meeting) onChange(upload.meeting);
+  });
+  const active = uploads.find((upload) => upload.state === "uploading");
+  const uploading = active !== undefined;
+  const last = uploads.filter((upload) => upload.state !== "uploading").pop();
+  const notice = last?.state === "done" ? `${last.fileName} uploaded` : "";
+  const error =
+    fileError || (last?.state === "error" ? (last.error ?? "") : "");
 
-  // Leaving the page would silently cancel a long upload.
-  useEffect(() => {
-    if (!uploading) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [uploading]);
-
-  async function upload(file: File) {
-    setError("");
-    setNotice("");
+  function upload(file: File) {
+    setFileError("");
+    if (input.current) input.current.value = "";
     const problem = recordingProblem(file);
     if (problem) {
-      setError(problem);
+      setFileError(problem);
       return;
     }
-    setProgress(0);
-    try {
-      const data = await uploadRecording(meeting.id, file, setProgress);
-      onChange(data.meeting);
-      setNotice(`${file.name} uploaded`);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "We couldn't upload that recording. Please try again.",
-      );
-    } finally {
-      setProgress(null);
-      if (input.current) input.current.value = "";
-    }
+    start(meeting, file);
   }
 
   return (
@@ -99,7 +82,7 @@ export function MeetingRecordings({
       ) : (
         <p className="meeting-empty-copy">No recordings uploaded yet.</p>
       )}
-      {meeting.canManage && (
+      {meeting.canManage && !meeting.deleting && (
         <div className="recording-upload">
           <input
             ref={input}
@@ -109,17 +92,20 @@ export function MeetingRecordings({
             hidden
             onChange={(event) => {
               const file = event.target.files?.[0];
-              if (file) void upload(file);
+              if (file) upload(file);
             }}
           />
-          {uploading ? (
+          {active ? (
             <div className="recording-progress">
               <progress
                 max={100}
-                value={progress}
+                value={active.progress}
                 aria-label="Recording upload progress"
               />
-              <span role="status">Uploading… {progress}%</span>
+              <span role="status">
+                Uploading… {active.progress}% · You can leave this page while it
+                finishes.
+              </span>
             </div>
           ) : (
             <div className="notes-actions">

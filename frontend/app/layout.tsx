@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { SiteNav } from "./components/site-nav";
+import { UploadProvider } from "./components/upload-provider";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -23,21 +24,23 @@ export default function RootLayout({
         <a className="skip-link" href="#main-content">
           Skip to content
         </a>
-        <header className="site-header">
-          <div className="header-inner">
-            <Link
-              href="/"
-              className="wordmark"
-              aria-label="Meeting Momentum home"
-            >
-              <span>meeting</span>
-              <span>momentum</span>
-            </Link>
-            <SiteNav />
-          </div>
-        </header>
-        {children}
-        <footer className="site-footer">Meeting Momentum</footer>
+        <UploadProvider>
+          <header className="site-header">
+            <div className="header-inner">
+              <Link
+                href="/"
+                className="wordmark"
+                aria-label="Meeting Momentum home"
+              >
+                <span>meeting</span>
+                <span>momentum</span>
+              </Link>
+              <SiteNav />
+            </div>
+          </header>
+          {children}
+          <footer className="site-footer">Meeting Momentum</footer>
+        </UploadProvider>
       </body>
     </html>
   );
