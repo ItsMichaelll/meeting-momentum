@@ -67,10 +67,22 @@ module "lambda" {
   execution_role_name = module.lambda_execution.role_name
   media_bucket_name   = module.s3_media.bucket_id
   media_bucket_arn    = module.s3_media.bucket_arn
+
+  transcript_bucket_name     = module.transcribe.transcribe_bucket_id
+  transcript_bucket_arn      = module.transcribe.transcribe_bucket_arn
+  transcribe_vocabulary_name = module.transcribe.vocabulary_name
 }
 
 resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {
   security_group_id            = module.network.secrets_endpoint_security_group_id
+  referenced_security_group_id = module.lambda.security_group_id
+  from_port                    = 443
+  to_port                      = 443
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "transcribe_from_lambda" {
+  security_group_id            = module.network.transcribe_endpoint_security_group_id
   referenced_security_group_id = module.lambda.security_group_id
   from_port                    = 443
   to_port                      = 443

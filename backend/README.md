@@ -93,10 +93,10 @@ canManage }] }`.
   `ownerName`, `participants`, `decisions`, `actionItems`, and `canManage`.
   Action items include `assigneeName`.
 - `DELETE /meetings/{meetingId}` permanently deletes the meeting and its linked
-  database records in one transaction, and removes its recordings from the media
-  bucket. Only its owner can delete it; user profiles and other meetings are
-  retained. Meetings with external AI jobs or scheduled reminders return `409`
-  until those external resources are removed.
+  database records in one transaction, and removes its recordings and transcript
+  files from S3. Only its owner can delete it; user profiles and other meetings
+  are retained. It returns `409` while a transcription is still running or while
+  reminders are scheduled.
 - `POST /meetings/{meetingId}/recordings` (owner only) accepts `{ fileName,
 contentType: "video/mp4", sizeBytes }` for an `.mp4` up to 2 GB and returns
   `201 { recordingId, upload: { url, fields } }`. The browser posts the file
@@ -105,8 +105,22 @@ contentType: "video/mp4", sizeBytes }` for an `.mp4` up to 2 GB and returns
 - `PATCH /meetings/{meetingId}/recordings/{recordingId}` (owner only) confirms the
   object exists in S3, marks it uploaded and returns full `{ meeting }` details.
   Returns `409` if the file has not arrived yet. Meeting details include
-  `recordings: [{ id, fileName, sizeBytes, uploadedByName, uploadedAt }]`, listing
-  confirmed uploads only.
+  `recordings: [{ id, fileName, sizeBytes, uploadedByName, uploadedAt, transcript }]`,
+  listing confirmed uploads only.
+- The first confirmation also starts an Amazon Transcribe job (en-US, speaker
+  labels, the project's custom vocabulary). Output JSON goes to the transcribe
+  bucket. EventBridge sends the job's completion or failure to the
+  `momentum_transcription_events` Lambda (`TranscribeEvents.py`), which saves
+  readable text such as `[00:01:05] Speaker 2: …`. Repeated events are ignored.
+  `transcript` is the newest attempt: `{ id, status, errorMessage, text, edited,
+reviewStatus, reviewedByName, reviewedAt }`, or `null` before one starts.
+- `POST /meetings/{meetingId}/recordings/{recordingId}/transcripts` (owner only)
+  starts a job when none exists or the last one failed; otherwise `409`.
+- `PATCH /meetings/{meetingId}/transcripts/{transcriptId}` (owner only) accepts
+  `{ text, approved }` for a finished transcript. The original Transcribe text
+  is kept in `result_text`; edits go to `reviewed_text`. `approved: true` records
+  the reviewer and time; saving with `approved: false` clears any earlier
+  approval, so only reviewed text is ever marked approved.
 - `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
   `startsAt`, `endsAt`, `participantIds`, and `status` (`scheduled`, `completed`,
   `cancelled`). A supplied participant list replaces membership atomically with

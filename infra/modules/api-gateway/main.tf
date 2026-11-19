@@ -10,16 +10,18 @@ locals {
   # Every application method uses the same Cognito authorizer. OPTIONS remains
   # public so browsers can complete CORS preflight before sending an ID token.
   routes = {
-    (var.rest_api_path)                                      = ["get", "post"]
-    "${var.rest_api_path}/{meetingId}"                       = ["get", "patch", "delete"]
-    "${var.rest_api_path}/{meetingId}/participants"          = ["post"]
-    "${var.rest_api_path}/{meetingId}/participants/{userId}" = ["delete"]
-    "${var.rest_api_path}/{meetingId}/recordings"            = ["post"]
-    "${var.rest_api_path}/{meetingId}/recordings/{fileId}"   = ["patch"]
-    "/profile"                                               = ["get", "patch"]
-    "/users"                                                 = ["get"]
-    "/action-items"                                          = ["get"]
-    "/action-items/{itemId}"                                 = ["patch"]
+    (var.rest_api_path)                                                = ["get", "post"]
+    "${var.rest_api_path}/{meetingId}"                                 = ["get", "patch", "delete"]
+    "${var.rest_api_path}/{meetingId}/participants"                    = ["post"]
+    "${var.rest_api_path}/{meetingId}/participants/{userId}"           = ["delete"]
+    "${var.rest_api_path}/{meetingId}/recordings"                      = ["post"]
+    "${var.rest_api_path}/{meetingId}/recordings/{fileId}"             = ["patch"]
+    "${var.rest_api_path}/{meetingId}/recordings/{fileId}/transcripts" = ["post"]
+    "${var.rest_api_path}/{meetingId}/transcripts/{transcriptId}"      = ["patch"]
+    "/profile"                                                         = ["get", "patch"]
+    "/users"                                                           = ["get"]
+    "/action-items"                                                    = ["get"]
+    "/action-items/{itemId}"                                           = ["patch"]
   }
 }
 

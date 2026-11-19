@@ -30,11 +30,18 @@ resource "aws_iam_role_policy" "read_secret" {
 }
 
 # The API signs browser uploads, confirms they arrived, and removes recordings
-# when their meeting is deleted.
+# and transcripts when their meeting is deleted. Transcribe reads recordings
+# and writes transcripts using these same permissions.
 data "aws_iam_policy_document" "media" {
   statement {
     actions   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
-    resources = ["${var.media_bucket_arn}/*"]
+    resources = ["${var.media_bucket_arn}/*", "${var.transcript_bucket_arn}/*"]
+  }
+
+  statement {
+    # Only these two read/start actions are granted; no delete or vocabulary changes.
+    actions   = ["transcribe:StartTranscriptionJob", "transcribe:GetTranscriptionJob"]
+    resources = ["*"]
   }
 }
 
@@ -68,15 +75,75 @@ resource "aws_lambda_function" "this" {
 
   environment {
     variables = {
-      DB_HOST       = var.db_host
-      DB_PORT       = tostring(var.db_port)
-      DB_NAME       = var.db_name
-      DB_SECRET_ARN = var.db_secret_arn
-      MEDIA_BUCKET  = var.media_bucket_name
+      DB_HOST               = var.db_host
+      DB_PORT               = tostring(var.db_port)
+      DB_NAME               = var.db_name
+      DB_SECRET_ARN         = var.db_secret_arn
+      MEDIA_BUCKET          = var.media_bucket_name
+      TRANSCRIPT_BUCKET     = var.transcript_bucket_name
+      TRANSCRIBE_VOCABULARY = var.transcribe_vocabulary_name
     }
   }
 
   depends_on = [aws_iam_role_policy.read_secret, aws_iam_role_policy.media]
+}
+
+# Saves each finished or failed Transcribe job. Jobs run for minutes, so no
+# API request waits for one.
+resource "aws_lambda_function" "transcription_events" {
+  filename         = data.archive_file.lambda_zip.output_path
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  function_name    = "momentum_transcription_events"
+  role             = var.execution_role_arn
+  handler          = "TranscribeEvents.lambda_handler"
+  runtime          = var.runtime
+  architectures    = ["x86_64"]
+  # Transcript JSON for a long meeting can be several megabytes.
+  memory_size = 256
+  timeout     = 30
+
+  vpc_config {
+    subnet_ids         = var.private_subnet_ids
+    security_group_ids = [aws_security_group.lambda.id]
+  }
+
+  environment {
+    variables = {
+      DB_HOST       = var.db_host
+      DB_PORT       = tostring(var.db_port)
+      DB_NAME       = var.db_name
+      DB_SECRET_ARN = var.db_secret_arn
+    }
+  }
+
+  depends_on = [aws_iam_role_policy.read_secret, aws_iam_role_policy.media]
+}
+
+resource "aws_cloudwatch_event_rule" "transcription_finished" {
+  name        = "momentum-transcription-finished"
+  description = "Completed or failed Transcribe jobs started by this application."
+
+  event_pattern = jsonencode({
+    source        = ["aws.transcribe"]
+    "detail-type" = ["Transcribe Job State Change"]
+    detail = {
+      TranscriptionJobStatus = ["COMPLETED", "FAILED"]
+      TranscriptionJobName   = [{ prefix = "mm-" }]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "transcription_finished" {
+  rule = aws_cloudwatch_event_rule.transcription_finished.name
+  arn  = aws_lambda_function.transcription_events.arn
+}
+
+resource "aws_lambda_permission" "transcription_finished" {
+  statement_id  = "AllowTranscriptionEvents"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.transcription_events.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.transcription_finished.arn
 }
 resource "aws_lambda_function_url" "this" {
   count              = var.enable_function_url ? 1 : 0

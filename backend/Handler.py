@@ -12,16 +12,33 @@ from uuid import UUID, uuid4
 import boto3
 import psycopg2
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from psycopg2.extras import RealDictCursor
 
 _conn = None
 _s3_client = None
+_transcribe_client = None
 logger = logging.getLogger(__name__)
 
 # Amazon Transcribe accepts media files up to 2 GB.
 MAX_RECORDING_BYTES = 2 * 1024**3
 UPLOAD_FORM_SECONDS = 15 * 60
+# Several hours of speech; far below API Gateway's request size limit.
+MAX_TRANSCRIPT_CHARS = 500_000
+
+
+def _transcribe():
+    global _transcribe_client
+    if _transcribe_client is None:
+        # Reached through the VPC's private Transcribe endpoint. Short timeouts
+        # keep a slow call from using up the API's 10-second limit.
+        _transcribe_client = boto3.client(
+            "transcribe",
+            config=Config(
+                connect_timeout=3, read_timeout=5, retries={"max_attempts": 2}
+            ),
+        )
+    return _transcribe_client
 
 
 def _s3():
@@ -319,8 +336,140 @@ def _meeting_details(cur, meeting, user_id):
             ORDER BY f.created_at, f.id""",
         (meeting["id"],),
     )
-    meeting["recordings"] = [dict(row) for row in cur.fetchall()]
+    recordings = [dict(row) for row in cur.fetchall()]
+    # The newest attempt for each recording; a retry replaces a failed attempt.
+    cur.execute(
+        """SELECT DISTINCT ON (r.input_file_id) r.input_file_id AS "recordingId",
+                r.id, r.processing_status AS status, r.error_message AS "errorMessage",
+                COALESCE(r.reviewed_text, r.result_text) AS text,
+                (r.reviewed_text IS NOT NULL
+                    AND r.reviewed_text IS DISTINCT FROM r.result_text) AS edited,
+                r.review_status AS "reviewStatus", u.display_name AS "reviewedByName",
+                r.reviewed_at AS "reviewedAt"
+            FROM ai_results r LEFT JOIN users u ON u.id = r.reviewed_by
+            WHERE r.meeting_id = %s AND r.kind = 'transcript'
+            ORDER BY r.input_file_id, r.created_at DESC, r.id DESC""",
+        (meeting["id"],),
+    )
+    transcripts = {}
+    for row in cur.fetchall():
+        transcript = dict(row)
+        transcripts[str(transcript.pop("recordingId"))] = transcript
+    for recording in recordings:
+        recording["transcript"] = transcripts.get(str(recording["id"]))
+    meeting["recordings"] = recordings
     return response(200, {"meeting": meeting})
+
+
+def _start_transcription(cur, meeting_id, recording, user_id):
+    result_id = str(uuid4())
+    job_name = f"mm-{result_id}"
+    output_bucket = os.environ["TRANSCRIPT_BUCKET"]
+    output_key = f"meetings/{meeting_id}/transcripts/{result_id}.json"
+    try:
+        _transcribe().start_transcription_job(
+            TranscriptionJobName=job_name,
+            LanguageCode="en-US",
+            MediaFormat="mp4",
+            Media={
+                "MediaFileUri": f"s3://{recording['s3_bucket']}/{recording['s3_key']}"
+            },
+            OutputBucketName=output_bucket,
+            OutputKey=output_key,
+            Settings={
+                "VocabularyName": os.environ["TRANSCRIBE_VOCABULARY"],
+                "ShowSpeakerLabels": True,
+                "MaxSpeakerLabels": 10,
+            },
+        )
+    except (ClientError, BotoCoreError) as error:
+        # Keep the upload; the owner can retry from the meeting page.
+        logger.error("Transcription job did not start (%s)", type(error).__name__)
+        cur.execute(
+            """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
+                input_file_id, processing_status, error_message)
+                VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, 'failed', %s)""",
+            (
+                result_id,
+                meeting_id,
+                user_id,
+                recording["id"],
+                "Transcription couldn't start. Please try again.",
+            ),
+        )
+        return
+    cur.execute(
+        """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
+            input_file_id, external_job_id, processing_status, result_s3_bucket,
+            result_s3_key)
+            VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, %s, 'processing', %s, %s)""",
+        (
+            result_id,
+            meeting_id,
+            user_id,
+            recording["id"],
+            job_name,
+            output_bucket,
+            output_key,
+        ),
+    )
+
+
+def _retry_transcription(cur, meeting, file_id, user_id):
+    # Locking the recording stops two clicks from starting two paid jobs.
+    cur.execute(
+        """SELECT id, s3_bucket, s3_key FROM uploaded_files
+            WHERE id = %s AND meeting_id = %s AND kind = 'recording'
+                AND upload_status = 'uploaded' FOR UPDATE""",
+        (_uuid(file_id), meeting["id"]),
+    )
+    recording = cur.fetchone()
+    if not recording:
+        raise ApiError(404, "Recording not found.")
+    cur.execute(
+        """SELECT processing_status FROM ai_results
+            WHERE input_file_id = %s AND kind = 'transcript'
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (recording["id"],),
+    )
+    latest = cur.fetchone()
+    if latest and latest["processing_status"] != "failed":
+        raise ApiError(
+            409, "This recording already has a transcript or one in progress."
+        )
+    _start_transcription(cur, meeting["id"], recording, user_id)
+    return _meeting_details(cur, meeting, user_id)
+
+
+def _review_transcript(cur, event, meeting, transcript_id, user_id):
+    data = _body(event, {"text", "approved"})
+    approved = data.get("approved")
+    if type(approved) is not bool:
+        raise ApiError(400, "Choose whether to approve the transcript.")
+    text = _text(
+        data.get("text"), "transcript", maximum=MAX_TRANSCRIPT_CHARS, required=True
+    )
+    cur.execute(
+        """SELECT id, processing_status FROM ai_results
+            WHERE id = %s AND meeting_id = %s AND kind = 'transcript' FOR UPDATE""",
+        (_uuid(transcript_id), meeting["id"]),
+    )
+    transcript = cur.fetchone()
+    if not transcript:
+        raise ApiError(404, "Transcript not found.")
+    if transcript["processing_status"] != "succeeded":
+        raise ApiError(409, "This transcript isn't ready to review yet.")
+    # The original Transcribe output stays in result_text. Any save without
+    # approval clears an earlier approval, so approved text is always reviewed.
+    cur.execute(
+        """UPDATE ai_results SET reviewed_text = %s,
+            review_status = CASE WHEN %s THEN 'approved' ELSE 'pending' END,
+            reviewed_by = CASE WHEN %s THEN %s::uuid END,
+            reviewed_at = CASE WHEN %s THEN now() END
+            WHERE id = %s""",
+        (text, approved, approved, user_id, approved, transcript["id"]),
+    )
+    return _meeting_details(cur, meeting, user_id)
 
 
 def _start_recording_upload(cur, event, meeting, user_id):
@@ -376,6 +525,9 @@ def _finish_recording_upload(cur, meeting, file_id, user_id):
             "UPDATE uploaded_files SET upload_status = 'uploaded', size_bytes = %s WHERE id = %s",
             (stored["ContentLength"], recording["id"]),
         )
+        # Only the first confirmation starts a job, so repeat calls never
+        # start a second, paid transcription.
+        _start_transcription(cur, meeting["id"], recording, user_id)
     return _meeting_details(cur, meeting, user_id)
 
 
@@ -499,17 +651,23 @@ def _update_action(cur, event, item_id, profile):
 def _delete_meeting(cur, meeting):
     meeting_id = meeting["id"]
     # External resources need their own cleanup before their database links vanish.
-    # Recordings are removed below; AI jobs and schedules need their own cleanup.
+    # Recordings and finished transcripts are removed below. A running job would
+    # write its output after the meeting is gone, and schedules need their own cleanup.
     cur.execute(
         """SELECT EXISTS(SELECT 1 FROM ai_results WHERE meeting_id = %s
-            AND (external_job_id IS NOT NULL OR result_s3_bucket IS NOT NULL))
-        OR EXISTS(SELECT 1 FROM reminders r JOIN action_items a ON a.id = r.action_item_id
-            WHERE a.meeting_id = %s AND r.scheduler_name IS NOT NULL) AS linked""",
+            AND processing_status IN ('queued', 'processing')) AS running,
+        EXISTS(SELECT 1 FROM reminders r JOIN action_items a ON a.id = r.action_item_id
+            WHERE a.meeting_id = %s AND r.scheduler_name IS NOT NULL) AS scheduled""",
         (meeting_id, meeting_id),
     )
-    if cur.fetchone()["linked"]:
+    linked = cur.fetchone()
+    if linked["running"]:
         raise ApiError(
-            409, "Remove linked AI jobs and scheduled reminders before deleting this meeting."
+            409, "Wait for transcription to finish before deleting this meeting."
+        )
+    if linked["scheduled"]:
+        raise ApiError(
+            409, "Remove scheduled reminders before deleting this meeting."
         )
     cur.execute(
         "DELETE FROM reminders WHERE action_item_id IN (SELECT id FROM action_items WHERE meeting_id = %s)",
@@ -521,12 +679,17 @@ def _delete_meeting(cur, meeting):
         "UPDATE ai_results SET input_result_id = NULL WHERE meeting_id = %s",
         (meeting_id,),
     )
-    cur.execute("DELETE FROM ai_results WHERE meeting_id = %s", (meeting_id,))
+    cur.execute(
+        """DELETE FROM ai_results WHERE meeting_id = %s
+            RETURNING result_s3_bucket AS s3_bucket, result_s3_key AS s3_key""",
+        (meeting_id,),
+    )
+    stored_files = [row for row in cur.fetchall() if row["s3_bucket"]]
     cur.execute(
         "DELETE FROM uploaded_files WHERE meeting_id = %s RETURNING s3_bucket, s3_key",
         (meeting_id,),
     )
-    stored_files = cur.fetchall()
+    stored_files += cur.fetchall()
     cur.execute("DELETE FROM decisions WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meeting_participants WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
@@ -580,14 +743,24 @@ def _dispatch(cur, event, method, path, profile):
         return response(200, {"actionItems": [dict(row) for row in cur.fetchall()]})
     elif (match := re.fullmatch(r"/action-items/([^/]+)", path)) and method == "PATCH":
         return _update_action(cur, event, match[1], profile)
-    elif match := re.fullmatch(r"/meetings/([^/]+)/recordings(?:/([^/]+))?", path):
-        # Like notes, recordings are managed only by the meeting's owner.
+    elif match := re.fullmatch(
+        r"/meetings/([^/]+)/recordings(?:/([^/]+)(/transcripts)?)?", path
+    ):
+        # Like notes, recordings and transcripts are managed only by the owner.
         if match[2] is None and method == "POST":
             meeting = _meeting(cur, match[1], user_id, owner_only=True)
             return _start_recording_upload(cur, event, meeting, user_id)
-        if match[2] is not None and method == "PATCH":
+        if match[2] is not None and match[3] is None and method == "PATCH":
             meeting = _meeting(cur, match[1], user_id, owner_only=True)
             return _finish_recording_upload(cur, meeting, match[2], user_id)
+        if match[3] is not None and method == "POST":
+            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            return _retry_transcription(cur, meeting, match[2], user_id)
+    elif (
+        match := re.fullmatch(r"/meetings/([^/]+)/transcripts/([^/]+)", path)
+    ) and method == "PATCH":
+        meeting = _meeting(cur, match[1], user_id, owner_only=True)
+        return _review_transcript(cur, event, meeting, match[2], user_id)
     elif match := re.fullmatch(
         r"/meetings/([^/]+)(?:/participants(?:/([^/]+))?)?", path
     ):

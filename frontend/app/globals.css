@@ -1641,6 +1641,7 @@ svg {
 .meeting-editor textarea,
 .auth-field select,
 .meeting-notes textarea,
+.transcript-editor,
 .participant-search {
   width: 100%;
   min-width: 0;
@@ -1654,7 +1655,8 @@ svg {
   line-height: 1.65;
 }
 .meeting-editor textarea,
-.meeting-notes textarea {
+.meeting-notes textarea,
+.transcript-editor {
   resize: vertical;
 }
 .meeting-notes textarea {
@@ -1945,6 +1947,47 @@ svg {
   height: 8px;
   accent-color: var(--blue-dark);
 }
+.transcript {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+.transcript summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 650;
+}
+.transcript-badge {
+  padding: 3px 9px;
+  border-radius: 7px;
+  background: #fdf3e2;
+  color: #7a4d0e;
+  font-size: 12px;
+  font-weight: 600;
+}
+.transcript-badge.transcript-approved {
+  background: #edf4ec;
+  color: #375e40;
+}
+.transcript-status {
+  color: var(--muted);
+  font-size: 13px;
+}
+.transcript-text {
+  max-height: 420px;
+  overflow-y: auto;
+}
+.transcript-editor {
+  min-height: 260px;
+}
+.transcript-actions {
+  display: flex;
+  justify-content: flex-end;
+}
 .auth-field input[type="file"] {
   min-height: 0;
   cursor: pointer;
@@ -1966,6 +2009,8 @@ svg {
 .meeting-editor textarea:focus-visible,
 .auth-field select:focus-visible,
 .meeting-notes textarea:focus-visible,
+.transcript-editor:focus-visible,
+.transcript summary:focus-visible,
 .participant-picker input:focus-visible {
   outline: 3px solid #2d8cff;
   outline-offset: 3px;

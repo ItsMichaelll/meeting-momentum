@@ -73,6 +73,18 @@ details page. Deleting a meeting also deletes its recordings.
 Uploads from `pnpm dev` work only on `http://localhost:3000`, the one local
 origin the bucket allows.
 
+### Transcripts
+
+Each uploaded recording is transcribed automatically by Amazon Transcribe. The
+recording shows **Transcribing…** and the page checks for the result every 15
+seconds; a few minutes is typical. A failed job shows its reason, and the owner
+can select **Retry transcription**.
+
+Open **Transcript** under a recording to read it. Owners can correct the text,
+**Save changes**, and **Approve** it. Changing an approved transcript clears the
+approval until it is approved again. Participants see the current text and
+whether it has been approved.
+
 Details use `/meetings/details/?id=<uuid>` so direct links and refresh work on the
 S3 static site. Keep the `id` query parameter when sharing a link.
 

@@ -2,10 +2,16 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  fetchMeeting,
   recordingProblem,
   uploadRecording,
   type MeetingDetails,
 } from "../lib/api";
+import { RecordingTranscript } from "./recording-transcript";
+
+// Transcribe reports completion to the backend, not the browser, so the page
+// checks for finished transcripts while any are still running.
+const TRANSCRIPT_REFRESH_MS = 15_000;
 
 export function formatBytes(bytes: number) {
   const units = ["bytes", "KB", "MB", "GB"];
@@ -37,6 +43,26 @@ export function MeetingRecordings({
   const input = useRef<HTMLInputElement>(null);
   const uploading = progress !== null;
   const recordings = meeting.recordings ?? [];
+  const transcribing = recordings.some(
+    (recording) =>
+      recording.transcript?.status === "queued" ||
+      recording.transcript?.status === "processing",
+  );
+
+  useEffect(() => {
+    if (!transcribing) return;
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      fetchMeeting(meeting.id, controller.signal)
+        .then((data) => onChange(data.meeting))
+        // A missed refresh is retried on the next interval.
+        .catch(() => undefined);
+    }, TRANSCRIPT_REFRESH_MS);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [transcribing, meeting.id, onChange]);
 
   // Leaving the page would silently cancel a long upload.
   useEffect(() => {
@@ -93,6 +119,15 @@ export function MeetingRecordings({
                   {uploadedAt(recording.uploadedAt)}
                 </time>
               </p>
+              {recording.transcript !== undefined && (
+                <RecordingTranscript
+                  meetingId={meeting.id}
+                  recordingId={recording.id}
+                  transcript={recording.transcript}
+                  canManage={meeting.canManage}
+                  onChange={onChange}
+                />
+              )}
             </li>
           ))}
         </ul>

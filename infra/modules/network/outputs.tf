@@ -9,3 +9,7 @@ output "private_subnet_ids" {
 output "secrets_endpoint_security_group_id" {
   value = module.security.secrets_endpoint_security_group_id
 }
+
+output "transcribe_endpoint_security_group_id" {
+  value = module.security.transcribe_endpoint_security_group_id
+}

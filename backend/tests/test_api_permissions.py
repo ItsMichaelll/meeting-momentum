@@ -6,8 +6,10 @@ PGPASSWORD/PGDATABASE settings. The fixture schema is removed after the suite.
 
 import base64
 import importlib.util
+import io
 import json
 import os
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -58,6 +60,13 @@ class ApiPermissionTests(unittest.TestCase):
         )
         cls.handler = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.handler)
+        # TranscribeEvents imports Handler by name, as it does inside Lambda.
+        sys.path.insert(0, str(BACKEND))
+        spec = importlib.util.spec_from_file_location(
+            "transcribe_events", BACKEND / "TranscribeEvents.py"
+        )
+        cls.events = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.events)
         cls.db = psycopg2.connect("")
         cls.schema = "api_test_" + uuid4().hex
         cls.db.autocommit = True
@@ -211,8 +220,9 @@ class ApiPermissionTests(unittest.TestCase):
         }
         storage.head_object.return_value = {"ContentLength": 1234}
         with (
-            patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
+            patch.dict(os.environ, self.AWS_ENV),
             patch.object(self.handler, "_s3", return_value=storage),
+            patch.object(self.handler, "_transcribe", return_value=MagicMock()),
         ):
             status, started = self.start_upload()
             self.assertEqual(status, 201)
@@ -300,6 +310,241 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(
             self.scalar("SELECT upload_status FROM uploaded_files"), "pending"
         )
+
+    AWS_ENV = {
+        "MEDIA_BUCKET": "media-bucket",
+        "TRANSCRIPT_BUCKET": "transcript-bucket",
+        "TRANSCRIBE_VOCABULARY": "meeting-vocab",
+    }
+
+    def upload(self, transcriber, storage=None):
+        """Upload and confirm a recording; returns (recording ID, meeting)."""
+        storage = storage or MagicMock()
+        storage.generate_presigned_post.return_value = {"url": "u", "fields": {}}
+        storage.head_object.return_value = {"ContentLength": 1234}
+        with (
+            patch.dict(os.environ, self.AWS_ENV),
+            patch.object(self.handler, "_s3", return_value=storage),
+            patch.object(self.handler, "_transcribe", return_value=transcriber),
+        ):
+            _, started = self.start_upload()
+            recording_id = started["recordingId"]
+            status, data = self.call(
+                "PATCH", f"/meetings/{MEETING}/recordings/{recording_id}"
+            )
+        self.assertEqual(status, 200)
+        return recording_id, data["meeting"]
+
+    def add_transcript(self, status="succeeded", text="Raw words."):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO uploaded_files(meeting_id,uploaded_by,kind,original_name,content_type,s3_bucket,s3_key,upload_status) VALUES(%s,%s,'recording','call.mp4','video/mp4','media-bucket',%s,'uploaded') RETURNING id",
+                (MEETING, OWNER, f"call-{uuid4().hex}.mp4"),
+            )
+            file_id = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO ai_results(meeting_id,requested_by,kind,service,input_file_id,external_job_id,processing_status,result_text,result_s3_bucket,result_s3_key) VALUES(%s,%s,'transcript','transcribe',%s,'mm-test',%s,%s,'transcript-bucket','out.json') RETURNING id",
+                (MEETING, OWNER, file_id, status, text if status == "succeeded" else None),
+            )
+            return str(file_id), str(cur.fetchone()[0])
+
+    def finish_event(self, job_name, status="COMPLETED"):
+        return {
+            "detail": {
+                "TranscriptionJobName": job_name,
+                "TranscriptionJobStatus": status,
+            }
+        }
+
+    def run_event(self, event, storage=None, transcriber=None):
+        with (
+            patch.object(self.events.Handler, "_get_conn", return_value=self.db),
+            patch.object(self.events.Handler, "_s3", return_value=storage),
+            patch.object(
+                self.events.Handler, "_transcribe", return_value=transcriber
+            ),
+        ):
+            return self.events.lambda_handler(event, None)
+
+    def test_confirmed_upload_starts_one_transcription_job(self):
+        transcriber = MagicMock()
+        recording_id, meeting = self.upload(transcriber)
+        job = transcriber.start_transcription_job.call_args.kwargs
+        self.assertEqual(
+            job["Media"]["MediaFileUri"],
+            f"s3://media-bucket/meetings/{MEETING}/recordings/{recording_id}.mp4",
+        )
+        self.assertEqual(job["OutputBucketName"], "transcript-bucket")
+        self.assertEqual(job["Settings"]["VocabularyName"], "meeting-vocab")
+        self.assertTrue(job["TranscriptionJobName"].startswith("mm-"))
+        transcript = meeting["recordings"][0]["transcript"]
+        self.assertEqual(transcript["status"], "processing")
+        self.assertEqual(job["TranscriptionJobName"], "mm-" + transcript["id"])
+        with (
+            patch.dict(os.environ, self.AWS_ENV),
+            patch.object(self.handler, "_transcribe", return_value=transcriber),
+        ):
+            path = f"/meetings/{MEETING}/recordings/{recording_id}"
+            self.assertEqual(self.call("PATCH", path)[0], 200)
+        transcriber.start_transcription_job.assert_called_once()
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 1)
+
+    def test_failed_start_keeps_recording_and_owner_can_retry_once(self):
+        from botocore.exceptions import ClientError
+
+        transcriber = MagicMock()
+        transcriber.start_transcription_job.side_effect = [
+            ClientError({"Error": {"Code": "ThrottlingException"}}, "Start"),
+            None,
+        ]
+        recording_id, meeting = self.upload(transcriber)
+        self.assertEqual(len(meeting["recordings"]), 1)
+        failed = meeting["recordings"][0]["transcript"]
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(failed["errorMessage"])
+        path = f"/meetings/{MEETING}/recordings/{recording_id}/transcripts"
+        with (
+            patch.dict(os.environ, self.AWS_ENV),
+            patch.object(self.handler, "_transcribe", return_value=transcriber),
+        ):
+            self.assertEqual(self.call("POST", path, "member")[0], 403)
+            status, data = self.call("POST", path)
+            self.assertEqual(status, 200)
+            retried = data["meeting"]["recordings"][0]["transcript"]
+            self.assertEqual(retried["status"], "processing")
+            self.assertNotEqual(retried["id"], failed["id"])
+            self.assertEqual(self.call("POST", path)[0], 409)
+        self.assertEqual(transcriber.start_transcription_job.call_count, 2)
+
+    def test_completion_event_saves_timestamped_transcript_once(self):
+        _, meeting = self.upload(MagicMock())
+        transcript_id = meeting["recordings"][0]["transcript"]["id"]
+        output = {
+            "results": {
+                "transcripts": [{"transcript": "Hello team. Thanks."}],
+                "audio_segments": [
+                    {"start_time": "1.2", "speaker_label": "spk_0", "transcript": "Hello team."},
+                    {"start_time": "65.0", "speaker_label": "spk_1", "transcript": "Thanks."},
+                ],
+            }
+        }
+        storage = MagicMock()
+        storage.get_object.return_value = {
+            "Body": io.BytesIO(json.dumps(output).encode())
+        }
+        event = self.finish_event("mm-" + transcript_id)
+        self.assertEqual(self.run_event(event, storage), {"updated": True})
+        self.assertEqual(self.run_event(event, storage), {"updated": False})
+        storage.get_object.assert_called_once_with(
+            Bucket="transcript-bucket",
+            Key=f"meetings/{MEETING}/transcripts/{transcript_id}.json",
+        )
+        _, data = self.call("GET", f"/meetings/{MEETING}", "member")
+        transcript = data["meeting"]["recordings"][0]["transcript"]
+        self.assertEqual(transcript["status"], "succeeded")
+        self.assertEqual(
+            transcript["text"],
+            "[00:00:01] Speaker 1: Hello team.\n[00:01:05] Speaker 2: Thanks.",
+        )
+        self.assertEqual(transcript["reviewStatus"], "pending")
+        self.assertFalse(transcript["edited"])
+
+    def test_failed_silent_and_unknown_jobs(self):
+        _, meeting = self.upload(MagicMock())
+        transcript_id = meeting["recordings"][0]["transcript"]["id"]
+        transcriber = MagicMock()
+        transcriber.get_transcription_job.return_value = {
+            "TranscriptionJob": {"FailureReason": "Unsupported media."}
+        }
+        event = self.finish_event("mm-" + transcript_id, "FAILED")
+        self.assertEqual(self.run_event(event, transcriber=transcriber), {"updated": True})
+        self.assertEqual(
+            self.scalar("SELECT error_message FROM ai_results"),
+            "Transcription failed: Unsupported media.",
+        )
+        _, second = self.upload(MagicMock())
+        silent = MagicMock()
+        silent.get_object.return_value = {
+            "Body": io.BytesIO(json.dumps({"results": {"transcripts": [{"transcript": ""}]}}).encode())
+        }
+        second_id = second["recordings"][1]["transcript"]["id"]
+        self.run_event(self.finish_event("mm-" + second_id), silent)
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results WHERE id = %s", (second_id,)),
+            "failed",
+        )
+        with self.assertRaises(LookupError):
+            self.run_event(self.finish_event("mm-unknown"))
+        self.assertEqual(
+            self.run_event({"detail": {"TranscriptionJobStatus": "IN_PROGRESS"}}),
+            {"updated": False},
+        )
+
+    def test_owner_edits_and_approves_while_original_is_kept(self):
+        _, transcript_id = self.add_transcript()
+        path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
+        status, data = self.call("PATCH", path, body={"text": "Fixed words.", "approved": False})
+        self.assertEqual(status, 200)
+        saved = data["meeting"]["recordings"][0]["transcript"]
+        self.assertEqual((saved["text"], saved["edited"], saved["reviewStatus"]), ("Fixed words.", True, "pending"))
+        _, data = self.call("PATCH", path, body={"text": "Fixed words.", "approved": True})
+        approved = data["meeting"]["recordings"][0]["transcript"]
+        self.assertEqual(approved["reviewStatus"], "approved")
+        self.assertEqual(approved["reviewedByName"], "Owner")
+        self.assertIsNotNone(approved["reviewedAt"])
+        # Editing approved text clears the approval.
+        _, data = self.call("PATCH", path, body={"text": "Fixed again.", "approved": False})
+        edited = data["meeting"]["recordings"][0]["transcript"]
+        self.assertEqual(edited["reviewStatus"], "pending")
+        self.assertIsNone(edited["reviewedByName"])
+        self.assertIsNone(edited["reviewedAt"])
+        self.assertEqual(self.scalar("SELECT result_text FROM ai_results"), "Raw words.")
+
+    def test_transcript_review_permissions_and_validation(self):
+        _, transcript_id = self.add_transcript()
+        path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
+        good = {"text": "Words.", "approved": True}
+        self.assertEqual(self.call("PATCH", path, "member", good)[0], 403)
+        self.assertEqual(self.call("PATCH", path, "outsider", good)[0], 404)
+        self.assertEqual(
+            self.call("PATCH", f"/meetings/{OTHER_MEETING}/transcripts/{transcript_id}", "other-owner", good)[0],
+            404,
+        )
+        for body in [
+            {"text": "  ", "approved": True},
+            {"text": "Words.", "approved": "yes"},
+            {"text": "Words."},
+            {"text": "Words.", "approved": True, "reviewedBy": MEMBER},
+            {"text": "x" * 500_001, "approved": False},
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(self.call("PATCH", path, body=body)[0], 400)
+        self.assertEqual(self.scalar("SELECT review_status FROM ai_results"), "pending")
+        _, running_id = self.add_transcript(status="processing")
+        running = f"/meetings/{MEETING}/transcripts/{running_id}"
+        self.assertEqual(self.call("PATCH", running, body=good)[0], 409)
+
+    def test_deletion_waits_for_transcription_then_removes_output(self):
+        _, transcript_id = self.add_transcript(status="processing")
+        recording_key = self.scalar("SELECT s3_key FROM uploaded_files")
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_results SET processing_status='succeeded', result_text='Done.' WHERE id=%s",
+                (transcript_id,),
+            )
+        storage = MagicMock()
+        with patch.object(self.handler, "_s3", return_value=storage):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        deleted = {
+            (c.kwargs["Bucket"], c.kwargs["Key"])
+            for c in storage.delete_object.call_args_list
+        }
+        self.assertEqual(
+            deleted,
+            {("transcript-bucket", "out.json"), ("media-bucket", recording_key)},
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 0)
 
     def test_only_meeting_owner_can_delete(self):
         for subject, expected in (
@@ -413,6 +658,8 @@ class ApiPermissionTests(unittest.TestCase):
             ("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}"),
             ("POST", f"/meetings/{MEETING}/recordings"),
             ("PATCH", f"/meetings/{MEETING}/recordings/{ITEM}"),
+            ("POST", f"/meetings/{MEETING}/recordings/{ITEM}/transcripts"),
+            ("PATCH", f"/meetings/{MEETING}/transcripts/{ITEM}"),
             ("GET", "/action-items"),
             ("PATCH", "/action-items/" + ITEM),
         ]:

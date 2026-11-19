@@ -18,3 +18,34 @@ resource "aws_vpc_endpoint" "secretsmanager" {
     Name = "${var.name}-secretsmanager"
   }
 }
+
+# The root module adds a rule allowing HTTPS from Lambda's security group.
+resource "aws_security_group" "transcribe_endpoint" {
+  name_prefix = "${var.name}-transcribe-"
+  description = "Allow Lambda to access Amazon Transcribe privately"
+  vpc_id      = var.vpc_id
+}
+
+data "aws_vpc_endpoint_service" "transcribe" {
+  service      = "transcribe"
+  service_type = "Interface"
+}
+
+# Lambda starts and checks transcription jobs through this endpoint.
+resource "aws_vpc_endpoint" "transcribe" {
+  vpc_id            = var.vpc_id
+  service_name      = data.aws_vpc_endpoint_service.transcribe.service_name
+  vpc_endpoint_type = "Interface"
+  # Transcribe is not offered in every Availability Zone. Lambdas in another
+  # zone still reach the endpoint through the VPC.
+  subnet_ids = [
+    for index, id in var.subnet_ids : id
+    if contains(data.aws_vpc_endpoint_service.transcribe.availability_zones, var.subnet_azs[index])
+  ]
+  security_group_ids  = [aws_security_group.transcribe_endpoint.id]
+  private_dns_enabled = true
+
+  tags = {
+    Name = "${var.name}-transcribe"
+  }
+}
