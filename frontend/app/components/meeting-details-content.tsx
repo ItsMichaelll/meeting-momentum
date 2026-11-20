@@ -217,31 +217,6 @@ function MeetingDetailView({
           <MeetingDecisions meeting={meeting} onChange={onChange} />
           <section
             className="meeting-section"
-          >
-            <div className="meeting-section-heading">
-              <h2 id="decisions-heading">Decisions</h2>
-              <span className="meeting-count">{meeting.decisions.length}</span>
-            </div>
-            {meeting.decisions.length ? (
-              <ul className="meeting-record-list">
-                {meeting.decisions.map((decision) => (
-                  <li key={decision.id}>
-                    <p className="meeting-text">{decision.description}</p>
-                    <p className="meeting-record-meta">
-                      {decision.authorName} ·{" "}
-                      <time dateTime={decision.createdAt}>
-                        {dateTime(decision.createdAt)}
-                      </time>
-                    </p>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="meeting-empty-copy">No decisions recorded yet.</p>
-            )}
-          </section>
-          <section
-            className="meeting-section"
             aria-labelledby="action-items-heading"
           >
             <div className="meeting-section-heading">
