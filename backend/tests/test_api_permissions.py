@@ -251,7 +251,9 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertIn("try deleting it again", body["message"])
         self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 1)
         self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
-        self.assertTrue(self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["deleting"])
+        self.assertTrue(
+            self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["deleting"]
+        )
 
     def test_partial_storage_failure_resumes_without_losing_remaining_files(self):
         first, second = (
@@ -296,10 +298,20 @@ class ApiPermissionTests(unittest.TestCase):
             # The meeting is read-only while deletion is unfinished.
             for method, path, subject, body in [
                 ("PATCH", f"/meetings/{MEETING}", "owner", {"title": "Renamed"}),
-                ("POST", f"/meetings/{MEETING}/participants", "owner", {"userId": OUTSIDER}),
+                (
+                    "POST",
+                    f"/meetings/{MEETING}/participants",
+                    "owner",
+                    {"userId": OUTSIDER},
+                ),
                 ("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}", "owner", None),
                 ("PATCH", f"/meetings/{MEETING}/recordings/{second}", "owner", None),
-                ("POST", f"/meetings/{MEETING}/recordings/{second}/transcripts", "owner", None),
+                (
+                    "POST",
+                    f"/meetings/{MEETING}/recordings/{second}/transcripts",
+                    "owner",
+                    None,
+                ),
                 (
                     "PATCH",
                     f"/meetings/{MEETING}/transcripts/{transcript_id}",
@@ -467,7 +479,13 @@ class ApiPermissionTests(unittest.TestCase):
             file_id = cur.fetchone()[0]
             cur.execute(
                 "INSERT INTO ai_results(meeting_id,requested_by,kind,service,input_file_id,external_job_id,processing_status,result_text,result_s3_bucket,result_s3_key) VALUES(%s,%s,'transcript','transcribe',%s,'mm-test',%s,%s,'transcript-bucket','out.json') RETURNING id",
-                (MEETING, OWNER, file_id, status, text if status == "succeeded" else None),
+                (
+                    MEETING,
+                    OWNER,
+                    file_id,
+                    status,
+                    text if status == "succeeded" else None,
+                ),
             )
             return str(file_id), str(cur.fetchone()[0])
 
@@ -483,11 +501,236 @@ class ApiPermissionTests(unittest.TestCase):
         with (
             patch.object(self.events.Handler, "_get_conn", return_value=self.db),
             patch.object(self.events.Handler, "_s3", return_value=storage),
-            patch.object(
-                self.events.Handler, "_transcribe", return_value=transcriber
-            ),
+            patch.object(self.events.Handler, "_transcribe", return_value=transcriber),
         ):
             return self.events.lambda_handler(event, None)
+
+    def test_bedrock_review_flow_requires_confirmed_input_and_assignment(self):
+        from botocore.exceptions import ClientError
+
+        import BedrockJobs
+
+        _, transcript_id = self.add_transcript()
+        source_path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
+        summary_path = f"/meetings/{MEETING}/summaries"
+        source = {"transcriptId": transcript_id}
+        self.assertEqual(self.call("POST", summary_path, "member", source)[0], 403)
+        self.assertEqual(self.call("POST", summary_path, body=source)[0], 409)
+        approved_text = "Member agreed to prepare a budget by Friday."
+        self.assertEqual(
+            self.call(
+                "PATCH", source_path, body={"text": approved_text, "approved": True}
+            )[0],
+            200,
+        )
+
+        dispatch = MagicMock()
+        dispatch.invoke.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException"}}, "Invoke"
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "BEDROCK_MODEL_ID": "test-model",
+                    "BEDROCK_WORKER_NAME": "test-worker",
+                },
+            ),
+            patch.object(self.handler, "_summary_jobs", return_value=dispatch),
+        ):
+            status, data = self.call("POST", summary_path, body=source)
+            self.assertEqual(status, 202)
+            self.assertEqual(data["meeting"]["summaries"][0]["status"], "failed")
+            dispatch.invoke.reset_mock(side_effect=True)
+            status, data = self.call("POST", summary_path, body=source)
+            self.assertEqual(status, 202)
+            summary_id = data["meeting"]["summaries"][0]["id"]
+            self.assertEqual(data["meeting"]["summaries"][0]["status"], "queued")
+            self.assertEqual(self.call("POST", summary_path, body=source)[0], 200)
+        dispatch.invoke.assert_called_once()
+        job = json.loads(dispatch.invoke.call_args.kwargs["Payload"])
+        self.assertEqual(job, {"resultId": summary_id})
+
+        model = MagicMock()
+        model.converse.return_value = {
+            "stopReason": "end_turn",
+            "output": {
+                "message": {
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "summary": "The team discussed the budget.",
+                                    "actionItems": [
+                                        {
+                                            "description": "Prepare a budget",
+                                            "owner": "Member",
+                                            "due": "Friday",
+                                        }
+                                    ],
+                                }
+                            )
+                        }
+                    ]
+                }
+            },
+        }
+        with (
+            patch.object(BedrockJobs.Handler, "_get_conn", return_value=self.db),
+            patch.object(BedrockJobs, "_runtime", return_value=model),
+        ):
+            self.assertTrue(BedrockJobs.lambda_handler(job, None)["updated"])
+            self.assertFalse(BedrockJobs.lambda_handler(job, None)["updated"])
+        model.converse.assert_called_once()
+        self.assertEqual(
+            model.converse.call_args.kwargs["messages"][0]["content"][0]["text"],
+            approved_text,
+        )
+        _, data = self.call("GET", f"/meetings/{MEETING}")
+        summary = data["meeting"]["summaries"][0]
+        draft = summary["drafts"][0]
+        self.assertEqual(summary["reviewStatus"], "pending")
+        self.assertIsNone(draft["assigneeId"])
+        self.assertIsNone(draft["dueAt"])
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+        self.assertEqual(
+            self.call("GET", f"/meetings/{MEETING}", "member")[1]["meeting"][
+                "summaries"
+            ],
+            [],
+        )
+
+        draft_path = f"/meetings/{MEETING}/action-item-drafts/{draft['id']}"
+        edit = {
+            "reviewStatus": "pending",
+            "description": "Revise the demo plan",
+            "assigneeId": MEMBER,
+            "dueAt": "2026-12-05T17:00:00Z",
+        }
+        self.assertEqual(self.call("PATCH", draft_path, "member", edit)[0], 403)
+        code, edited = self.call("PATCH", draft_path, body=edit)
+        self.assertEqual(code, 200)
+        saved_draft = edited["meeting"]["summaries"][0]["drafts"][0]
+        self.assertEqual(saved_draft["description"], edit["description"])
+        self.assertEqual(saved_draft["assigneeId"], MEMBER)
+        self.assertIsNotNone(saved_draft["dueAt"])
+        self.assertEqual(
+            self.call("PATCH", draft_path, body={**edit, "assigneeId": OUTSIDER})[0],
+            400,
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+        assignment = {
+            "reviewStatus": "accepted",
+            "description": "Prepare the revised budget",
+            "assigneeId": MEMBER,
+            "dueAt": "2026-12-05T17:00:00Z",
+        }
+        self.assertEqual(self.call("PATCH", draft_path, body=assignment)[0], 409)
+        self.assertEqual(
+            self.call(
+                "PATCH",
+                f"{summary_path}/{summary_id}",
+                body={
+                    "text": "The team agreed on a budget follow-up.",
+                    "approved": True,
+                },
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.call("PATCH", draft_path, body={**assignment, "assigneeId": OUTSIDER})[
+                0
+            ],
+            400,
+        )
+        for status in ("rejected", "rejected", "pending", "pending"):
+            self.assertEqual(
+                self.call("PATCH", draft_path, body={"reviewStatus": status})[0], 200
+            )
+        self.assertEqual(
+            self.call("PATCH", draft_path, "member", {"reviewStatus": "pending"})[0],
+            403,
+        )
+        for change in (
+            {"text": "Stale", "approved": False},
+            {"text": "Stale", "approved": True, "originalText": "Old text"},
+        ):
+            self.assertEqual(
+                self.call("PATCH", f"{summary_path}/{summary_id}", body=change)[0], 409
+            )
+        self.assertEqual(self.call("PATCH", draft_path, "member", assignment)[0], 403)
+        self.assertEqual(self.call("PATCH", draft_path, body=assignment)[0], 200)
+        self.assertEqual(self.call("PATCH", draft_path, body=assignment)[0], 200)
+        self.assertEqual(
+            self.call("PATCH", draft_path, body={"reviewStatus": "pending"})[0], 409
+        )
+        _, data = self.call("GET", "/action-items", "member")
+        self.assertEqual(
+            [item["description"] for item in data["actionItems"]].count(
+                assignment["description"]
+            ),
+            1,
+        )
+        _, data = self.call("GET", f"/meetings/{MEETING}", "member")
+        reviewed = data["meeting"]["summaries"][0]
+        self.assertEqual(reviewed["text"], "The team agreed on a budget follow-up.")
+        self.assertEqual(reviewed["drafts"], [])
+        self.assertNotIn("originalText", reviewed)
+
+    def test_bedrock_invalid_output_does_not_create_partial_drafts(self):
+        import BedrockJobs
+
+        _, transcript_id = self.add_transcript()
+        result_id = str(uuid4())
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO ai_results(id,meeting_id,requested_by,kind,service,model_id,input_result_id,input_text)
+                    VALUES(%s,%s,%s,'summary','bedrock','test-model',%s,'Reviewed transcript')""",
+                (result_id, MEETING, OWNER, transcript_id),
+            )
+        model = MagicMock()
+        model.converse.return_value = {
+            "stopReason": "end_turn",
+            "output": {
+                "message": {
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "summary": "Budget",
+                                    "actionItems": [
+                                        {
+                                            "description": "Valid draft",
+                                            "owner": None,
+                                            "due": None,
+                                        },
+                                        {
+                                            "description": "Invalid draft",
+                                            "owner": {"id": MEMBER},
+                                            "due": None,
+                                        },
+                                    ],
+                                }
+                            )
+                        }
+                    ]
+                }
+            },
+        }
+        with (
+            patch.object(BedrockJobs.Handler, "_get_conn", return_value=self.db),
+            patch.object(BedrockJobs, "_runtime", return_value=model),
+        ):
+            self.assertFalse(
+                BedrockJobs.lambda_handler({"resultId": result_id}, None)["updated"]
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_item_drafts"), 0)
+        self.assertEqual(
+            self.scalar(
+                "SELECT processing_status FROM ai_results WHERE id = %s", (result_id,)
+            ),
+            "failed",
+        )
 
     def test_confirmed_upload_starts_one_transcription_job(self):
         transcriber = MagicMock()
@@ -546,8 +789,16 @@ class ApiPermissionTests(unittest.TestCase):
             "results": {
                 "transcripts": [{"transcript": "Hello team. Thanks."}],
                 "audio_segments": [
-                    {"start_time": "1.2", "speaker_label": "spk_0", "transcript": "Hello team."},
-                    {"start_time": "65.0", "speaker_label": "spk_1", "transcript": "Thanks."},
+                    {
+                        "start_time": "1.2",
+                        "speaker_label": "spk_0",
+                        "transcript": "Hello team.",
+                    },
+                    {
+                        "start_time": "65.0",
+                        "speaker_label": "spk_1",
+                        "transcript": "Thanks.",
+                    },
                 ],
             }
         }
@@ -580,7 +831,9 @@ class ApiPermissionTests(unittest.TestCase):
             "TranscriptionJob": {"FailureReason": "Unsupported media."}
         }
         event = self.finish_event("mm-" + transcript_id, "FAILED")
-        self.assertEqual(self.run_event(event, transcriber=transcriber), {"updated": True})
+        self.assertEqual(
+            self.run_event(event, transcriber=transcriber), {"updated": True}
+        )
         self.assertEqual(
             self.scalar("SELECT error_message FROM ai_results"),
             "Transcription failed: Unsupported media.",
@@ -588,12 +841,16 @@ class ApiPermissionTests(unittest.TestCase):
         _, second = self.upload(MagicMock())
         silent = MagicMock()
         silent.get_object.return_value = {
-            "Body": io.BytesIO(json.dumps({"results": {"transcripts": [{"transcript": ""}]}}).encode())
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": ""}]}}).encode()
+            )
         }
         second_id = second["recordings"][1]["transcript"]["id"]
         self.run_event(self.finish_event("mm-" + second_id), silent)
         self.assertEqual(
-            self.scalar("SELECT processing_status FROM ai_results WHERE id = %s", (second_id,)),
+            self.scalar(
+                "SELECT processing_status FROM ai_results WHERE id = %s", (second_id,)
+            ),
             "failed",
         )
         with self.assertRaises(LookupError):
@@ -668,7 +925,9 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.get_object.return_value = {
             "Body": io.BytesIO(
-                json.dumps({"results": {"transcripts": [{"transcript": "Hi."}]}}).encode()
+                json.dumps(
+                    {"results": {"transcripts": [{"transcript": "Hi."}]}}
+                ).encode()
             )
         }
         self.assertEqual(
@@ -689,7 +948,9 @@ class ApiPermissionTests(unittest.TestCase):
         attempt_id = meeting["recordings"][0]["transcript"]["id"]
         failed = self.job_status("FAILED", "Unsupported media.")
         self.assertEqual(
-            self.run_event(self.finish_event("mm-" + attempt_id, "FAILED"), transcriber=failed),
+            self.run_event(
+                self.finish_event("mm-" + attempt_id, "FAILED"), transcriber=failed
+            ),
             {"updated": True},
         )
         self.assertEqual(
@@ -716,7 +977,9 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(retried["status"], "processing")
         self.assertEqual(transcriber.start_transcription_job.call_count, 2)
         self.assertEqual(
-            self.scalar("SELECT processing_status FROM ai_results WHERE id = %s", (lost_id,)),
+            self.scalar(
+                "SELECT processing_status FROM ai_results WHERE id = %s", (lost_id,)
+            ),
             "failed",
         )
 
@@ -737,7 +1000,9 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.get_object.return_value = {
             "Body": io.BytesIO(
-                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+                json.dumps(
+                    {"results": {"transcripts": [{"transcript": "Done."}]}}
+                ).encode()
             )
         }
         status, data = self.retry(recording_id, finished, storage)
@@ -770,7 +1035,9 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.get_object.return_value = {
             "Body": io.BytesIO(
-                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+                json.dumps(
+                    {"results": {"transcripts": [{"transcript": "Done."}]}}
+                ).encode()
             )
         }
         with (
@@ -800,22 +1067,33 @@ class ApiPermissionTests(unittest.TestCase):
     def test_owner_edits_and_approves_while_original_is_kept(self):
         _, transcript_id = self.add_transcript()
         path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
-        status, data = self.call("PATCH", path, body={"text": "Fixed words.", "approved": False})
+        status, data = self.call(
+            "PATCH", path, body={"text": "Fixed words.", "approved": False}
+        )
         self.assertEqual(status, 200)
         saved = data["meeting"]["recordings"][0]["transcript"]
-        self.assertEqual((saved["text"], saved["edited"], saved["reviewStatus"]), ("Fixed words.", True, "pending"))
-        _, data = self.call("PATCH", path, body={"text": "Fixed words.", "approved": True})
+        self.assertEqual(
+            (saved["text"], saved["edited"], saved["reviewStatus"]),
+            ("Fixed words.", True, "pending"),
+        )
+        _, data = self.call(
+            "PATCH", path, body={"text": "Fixed words.", "approved": True}
+        )
         approved = data["meeting"]["recordings"][0]["transcript"]
         self.assertEqual(approved["reviewStatus"], "approved")
         self.assertEqual(approved["reviewedByName"], "Owner")
         self.assertIsNotNone(approved["reviewedAt"])
         # Editing approved text clears the approval.
-        _, data = self.call("PATCH", path, body={"text": "Fixed again.", "approved": False})
+        _, data = self.call(
+            "PATCH", path, body={"text": "Fixed again.", "approved": False}
+        )
         edited = data["meeting"]["recordings"][0]["transcript"]
         self.assertEqual(edited["reviewStatus"], "pending")
         self.assertIsNone(edited["reviewedByName"])
         self.assertIsNone(edited["reviewedAt"])
-        self.assertEqual(self.scalar("SELECT result_text FROM ai_results"), "Raw words.")
+        self.assertEqual(
+            self.scalar("SELECT result_text FROM ai_results"), "Raw words."
+        )
 
     def test_transcript_review_permissions_and_validation(self):
         _, transcript_id = self.add_transcript()
@@ -824,7 +1102,12 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(self.call("PATCH", path, "member", good)[0], 403)
         self.assertEqual(self.call("PATCH", path, "outsider", good)[0], 404)
         self.assertEqual(
-            self.call("PATCH", f"/meetings/{OTHER_MEETING}/transcripts/{transcript_id}", "other-owner", good)[0],
+            self.call(
+                "PATCH",
+                f"/meetings/{OTHER_MEETING}/transcripts/{transcript_id}",
+                "other-owner",
+                good,
+            )[0],
             404,
         )
         for body in [
@@ -1505,9 +1788,7 @@ class ApiPermissionTests(unittest.TestCase):
             },
         )
         self.assertEqual(status, 201)
-        created = next(
-            i for i in data["meeting"]["actionItems"] if i["id"] != ITEM
-        )
+        created = next(i for i in data["meeting"]["actionItems"] if i["id"] != ITEM)
         self.assertEqual(created["description"], "Draft the budget")
         self.assertEqual(created["status"], "open")
         self.assertEqual(created["createdById"], OWNER)
@@ -1610,7 +1891,9 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(
             self.call("PATCH", path, "outsider", {"status": "completed"})[0], 409
         )
-        self.assertEqual(self.call("PATCH", path, body={"status": "in_progress"})[0], 409)
+        self.assertEqual(
+            self.call("PATCH", path, body={"status": "in_progress"})[0], 409
+        )
         _, restored = self.call("PATCH", path, body={"status": "open"})
         self.assertEqual(restored["actionItem"]["status"], "open")
         self.assertEqual(
@@ -1707,17 +1990,27 @@ class ApiPermissionTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 404)
         self.assertEqual(
-            self.scalar("SELECT description FROM decisions WHERE id = %s", (theirs_id,)),
+            self.scalar(
+                "SELECT description FROM decisions WHERE id = %s", (theirs_id,)
+            ),
             "Theirs",
         )
         self.assertEqual(
-            self.call("PATCH", self.decision_path(str(uuid4())), "owner",
-                      {"description": "Nothing here"})[0],
+            self.call(
+                "PATCH",
+                self.decision_path(str(uuid4())),
+                "owner",
+                {"description": "Nothing here"},
+            )[0],
             404,
         )
         self.assertEqual(
-            self.call("PATCH", self.decision_path("not-a-uuid"), "owner",
-                      {"description": "Bad id"})[0],
+            self.call(
+                "PATCH",
+                self.decision_path("not-a-uuid"),
+                "owner",
+                {"description": "Bad id"},
+            )[0],
             400,
         )
 
@@ -1741,9 +2034,9 @@ class ApiPermissionTests(unittest.TestCase):
                     self.call("POST", self.decision_path(), "owner", body)[0], 400
                 )
                 self.assertEqual(
-                    self.call(
-                        "PATCH", self.decision_path(decision_id), "owner", body
-                    )[0],
+                    self.call("PATCH", self.decision_path(decision_id), "owner", body)[
+                        0
+                    ],
                     400,
                 )
         for raw in ["{", "null", "[]"]:
@@ -1814,6 +2107,264 @@ class ApiPermissionTests(unittest.TestCase):
         )
         self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
         self.assertEqual(self.scalar("SELECT description FROM decisions"), "Original")
+    def search(self, term=None, subject="owner"):
+        request = event("GET", "/search", subject)
+        if term is not None:
+            request["queryStringParameters"] = {"q": term}
+        result = self.handler.lambda_handler(request, None)
+        return result["statusCode"], json.loads(result["body"])
+
+    def add_meeting(self, title, owner=OWNER, starts="now()", members=()):
+        meeting_id = str(uuid4())
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                f"INSERT INTO meetings(id,owner_id,title,starts_at,ends_at) "
+                f"VALUES(%s,%s,%s,{starts},{starts}+interval '1 hour')",
+                (meeting_id, owner, title),
+            )
+            for user_id in members:
+                cur.execute(
+                    "INSERT INTO meeting_participants(meeting_id,user_id) VALUES(%s,%s)",
+                    (meeting_id, user_id),
+                )
+        return meeting_id
+
+    def add_decision_row(self, meeting_id, description, author=OWNER):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO decisions(meeting_id,author_id,description) VALUES(%s,%s,%s) RETURNING id",
+                (meeting_id, author, description),
+            )
+            return str(cur.fetchone()[0])
+
+    def add_action_row(self, meeting_id, description, assignee=MEMBER):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO action_items(meeting_id,created_by,assignee_id,description,due_at) "
+                "VALUES(%s,%s,%s,%s,now()+interval '1 day') RETURNING id",
+                (meeting_id, OWNER, assignee, description),
+            )
+            return str(cur.fetchone()[0])
+
+    def test_search_finds_titles_decisions_and_action_items(self):
+        decision_id = self.add_decision_row(MEETING, "Adopt the quarterly roadmap")
+        status, data = self.search("our meeting")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["results"]), 1)
+        title_hit = data["results"][0]
+        self.assertEqual(
+            (title_hit["matchType"], title_hit["meetingId"], title_hit["itemId"]),
+            ("meeting", MEETING, None),
+        )
+        self.assertEqual(title_hit["title"], "Our meeting")
+        self.assertIsNotNone(title_hit["startsAt"])
+
+        _, data = self.search("roadmap")
+        self.assertEqual(len(data["results"]), 1)
+        hit = data["results"][0]
+        self.assertEqual(
+            (hit["matchType"], hit["meetingId"], hit["itemId"], hit["title"]),
+            ("decision", MEETING, decision_id, "Our meeting"),
+        )
+        self.assertEqual(hit["text"], "Adopt the quarterly roadmap")
+
+        _, data = self.search("assigned work")
+        self.assertEqual(len(data["results"]), 1)
+        hit = data["results"][0]
+        self.assertEqual(
+            (hit["matchType"], hit["meetingId"], hit["itemId"]),
+            ("action_item", MEETING, ITEM),
+        )
+
+    def test_search_is_case_insensitive_partial_and_trims_input(self):
+        self.add_decision_row(MEETING, "Adopt the Quarterly Roadmap")
+        for term in ["QUARTERLY", "terly road", "  roadmap  "]:
+            with self.subTest(term=term):
+                status, data = self.search(term)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(data["results"]), 1)
+
+    def test_search_one_term_can_match_all_three_kinds_in_one_meeting(self):
+        self.add_decision_row(MEETING, "Budget approved")
+        self.add_action_row(MEETING, "Send budget summary")
+        with self.db, self.db.cursor() as cur:
+            cur.execute("UPDATE meetings SET title='Budget review' WHERE id=%s", (MEETING,))
+        _, data = self.search("budget")
+        self.assertEqual(
+            sorted(r["matchType"] for r in data["results"]),
+            ["action_item", "decision", "meeting"],
+        )
+        self.assertEqual({r["meetingId"] for r in data["results"]}, {MEETING})
+
+    def test_participant_can_search_the_meeting_they_are_in(self):
+        self.add_decision_row(MEETING, "Hire a designer")
+        status, data = self.search("designer", "member")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["meetingId"] for r in data["results"]], [MEETING])
+
+    def test_search_never_returns_meetings_the_user_cannot_access(self):
+        # Matching content exists only in OTHER_MEETING.
+        self.add_decision_row(OTHER_MEETING, "Confidential acquisition plan", OTHER_OWNER)
+        self.add_action_row(OTHER_MEETING, "Confidential layoffs list", OTHER_OWNER)
+        for subject in ["owner", "member", "outsider"]:
+            for term in ["private meeting", "confidential", "acquisition", "layoffs"]:
+                with self.subTest(subject=subject, term=term):
+                    status, data = self.search(term, subject)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(data, {"results": [], "truncated": False})
+        # The rightful owner still finds it.
+        _, data = self.search("confidential", "other-owner")
+        self.assertEqual(len(data["results"]), 2)
+        # An outsider gets the same empty shape as for a term that matches nothing,
+        # so the response cannot reveal that hidden matches exist.
+        self.assertEqual(
+            self.search("confidential", "outsider"),
+            self.search("zzz-no-such-thing", "outsider"),
+        )
+
+    def test_search_only_returns_matches_from_accessible_meetings_when_mixed(self):
+        self.add_decision_row(MEETING, "Shared launch date")
+        self.add_decision_row(OTHER_MEETING, "Secret launch date", OTHER_OWNER)
+        _, data = self.search("launch date")
+        self.assertEqual([r["meetingId"] for r in data["results"]], [MEETING])
+        _, data = self.search("launch date", "other-owner")
+        self.assertEqual([r["meetingId"] for r in data["results"]], [OTHER_MEETING])
+
+    def test_assignee_outside_the_meeting_cannot_find_its_content(self):
+        # Assigned work does not grant access to the whole meeting's records.
+        item = self.add_action_row(MEETING, "Prepare outsider handoff", OUTSIDER)
+        status, data = self.search("handoff", "outsider")
+        self.assertEqual((status, data["results"]), (200, []))
+        self.assertTrue(item)
+
+    def test_search_results_stop_when_access_is_revoked(self):
+        self.add_decision_row(MEETING, "Approve vendor contract")
+        self.assertEqual(len(self.search("vendor", "member")[1]["results"]), 1)
+        self.assertEqual(
+            self.call("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}")[0], 200
+        )
+        self.assertEqual(self.search("vendor", "member")[1]["results"], [])
+        self.assertEqual(len(self.search("vendor", "owner")[1]["results"]), 1)
+
+    def test_search_hides_meetings_being_deleted_and_deleted_meetings(self):
+        self.add_decision_row(MEETING, "Approve vendor contract")
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE meetings SET deletion_started_at = now() WHERE id = %s",
+                (MEETING,),
+            )
+        for term in ["vendor", "our meeting", "assigned work"]:
+            with self.subTest(term=term):
+                self.assertEqual(self.search(term)[1]["results"], [])
+        with self.db, self.db.cursor() as cur:
+            cur.execute("UPDATE meetings SET deletion_started_at = NULL WHERE id = %s", (MEETING,))
+        self.assertEqual(len(self.search("vendor")[1]["results"]), 1)
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        self.assertEqual(self.search("vendor")[1]["results"], [])
+
+    def test_search_reflects_edited_records(self):
+        decision_id = self.add_decision_row(MEETING, "Original wording")
+        self.call(
+            "PATCH",
+            self.decision_path(decision_id),
+            "owner",
+            {"description": "Revised wording"},
+        )
+        self.assertEqual(self.search("original")[1]["results"], [])
+        self.assertEqual(len(self.search("revised")[1]["results"]), 1)
+
+    def test_search_empty_result_is_a_successful_empty_response(self):
+        status, data = self.search("nothing matches this")
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"results": [], "truncated": False})
+
+    def test_search_rejects_missing_blank_oversized_and_invalid_terms(self):
+        for term in [None, "", "   ", "\t\n", "x" * 101, "bad\x00term"]:
+            with self.subTest(term=term):
+                status, data = self.search(term)
+                self.assertEqual(status, 400)
+                self.assertIn("message", data)
+        # The limit itself is allowed.
+        self.assertEqual(self.search("x" * 100)[0], 200)
+        request = event("GET", "/search")
+        request["queryStringParameters"] = {"q": 42}
+        self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 400)
+
+    def test_search_treats_wildcards_literally(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute("UPDATE meetings SET title='Plan A' WHERE id=%s", (MEETING,))
+        pct = self.add_meeting("Hit 100% of goals")
+        under = self.add_meeting("snake_case naming")
+        bang = self.add_meeting("Ship it! today")
+        for term, expected in [("%", pct), ("_", under), ("!", bang), ("100%", pct)]:
+            with self.subTest(term=term):
+                _, data = self.search(term)
+                self.assertEqual([r["meetingId"] for r in data["results"]], [expected])
+        # "%" and "_" must not behave as match-everything wildcards.
+        self.assertEqual(self.search("P%A")[1]["results"], [])
+        self.assertEqual(self.search("Pl_n")[1]["results"], [])
+
+    def test_search_is_safe_against_sql_injection_attempts(self):
+        for term in ["' OR '1'='1", "'; DROP TABLE meetings; --", "%' OR TRUE --"]:
+            with self.subTest(term=term):
+                status, data = self.search(term)
+                self.assertEqual((status, data["results"]), (200, []))
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+
+    def test_search_orders_newest_meeting_first(self):
+        old = self.add_meeting("Budget old", starts="now() - interval '30 days'")
+        new = self.add_meeting("Budget new", starts="now() + interval '30 days'")
+        mid = self.add_meeting("Budget mid", starts="now()")
+        _, data = self.search("budget")
+        self.assertEqual([r["meetingId"] for r in data["results"]], [new, mid, old])
+
+    def test_search_limits_results_and_reports_truncation(self):
+        for number in range(50):
+            self.add_decision_row(MEETING, f"Capped item {number}")
+        _, data = self.search("capped item")
+        self.assertEqual((len(data["results"]), data["truncated"]), (50, False))
+        self.add_decision_row(MEETING, "Capped item 50")
+        _, data = self.search("capped item")
+        self.assertEqual((len(data["results"]), data["truncated"]), (50, True))
+
+    def test_search_results_expose_only_the_documented_fields(self):
+        self.add_decision_row(MEETING, "Adopt the roadmap")
+        _, data = self.search("roadmap")
+        self.assertEqual(set(data), {"results", "truncated"})
+        self.assertEqual(
+            set(data["results"][0]),
+            {"meetingId", "title", "startsAt", "matchType", "text", "itemId"},
+        )
+
+    def test_search_truncates_long_matching_text_in_results(self):
+        self.add_decision_row(MEETING, "needle " + "x" * 1500)
+        _, data = self.search("needle")
+        self.assertEqual(len(data["results"][0]["text"]), 300)
+
+    def test_search_requires_an_authorizer_identity(self):
+        request = event("GET", "/search")
+        request["requestContext"] = {}
+        request["headers"] = {"X-Auth-Token": "forged-token"}
+        request["queryStringParameters"] = {"q": "meeting"}
+        self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 401)
+
+    def test_search_only_supports_get(self):
+        for method in ["POST", "PATCH", "DELETE"]:
+            with self.subTest(method=method):
+                request = event(method, "/search")
+                request["queryStringParameters"] = {"q": "meeting"}
+                self.assertEqual(
+                    self.handler.lambda_handler(request, None)["statusCode"], 404
+                )
+
+    def test_search_database_failure_is_sanitized(self):
+        with patch.object(
+            self.handler, "_search", side_effect=RuntimeError("secret-database-detail")
+        ):
+            status, data = self.search("meeting")
+        self.assertEqual(status, 500)
+        self.assertNotIn("secret", json.dumps(data))
+        self.assertEqual(self.search("meeting")[0], 200)
 
     def test_directory_only_exposes_display_names_and_ids(self):
         status, data = self.call("GET", "/users")

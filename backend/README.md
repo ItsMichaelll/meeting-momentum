@@ -102,7 +102,7 @@ canManage }] }`.
 - `DELETE /meetings/{meetingId}` permanently deletes the meeting and its linked
   database records, and removes its recordings and transcript files from S3.
   Deletion is resumable: the meeting is first marked as deleting (`deleting:
-  true`; edits, participant changes, uploads, transcript actions and action-item
+true`; edits, participant changes, uploads, transcript actions and action-item
   updates then return `409`), and each stored file is removed from S3 together
   with its row. If storage fails partway, the call returns `503` and calling
   `DELETE` again resumes. Only its owner can delete it; user profiles and other
@@ -142,6 +142,17 @@ reviewStatus, reviewedByName, reviewedAt }`, or `null` before one starts.
   is kept in `result_text`; edits go to `reviewed_text`. `approved: true` records
   the reviewer and time; saving with `approved: false` clears any earlier
   approval, so only reviewed text is ever marked approved.
+- `POST /meetings/{meetingId}/summaries` (owner only) accepts `{ transcriptId }`
+  for an approved transcript from the same meeting. It queues a Bedrock job
+  using the approved text. The meeting details response includes the job status,
+  summary, and proposed action items as they become available.
+- `PATCH /meetings/{meetingId}/summaries/{summaryId}` (owner only) accepts
+  `{ text, approved }`. The original summary and the owner's revision are stored
+  separately. Participants see the approved summary.
+- `PATCH /meetings/{meetingId}/action-item-drafts/{draftId}` (owner only) accepts
+  `{ reviewStatus: "rejected" }` or `{ reviewStatus: "accepted", description,
+assigneeId, dueAt }`. After summary approval, accepting a draft adds one
+  normal action item with the confirmed details. Retrying cannot add a duplicate.
 - `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
   `startsAt`, `endsAt`, `participantIds`, and `status` (`scheduled`, `completed`,
   `cancelled`). A supplied participant list replaces membership atomically with

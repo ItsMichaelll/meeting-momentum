@@ -54,7 +54,9 @@ async function request(path: string, options: RequestInit = {}) {
   // apiUrl is the existing Terraform /meetings output. Sibling routes share
   // its API Gateway stage, so existing environments need no new frontend value.
   const url = new URL(apiUrl);
-  url.pathname = url.pathname.replace(/\/meetings\/?$/, "") + path;
+  const [pathname, query] = path.split("?");
+  url.pathname = url.pathname.replace(/\/meetings\/?$/, "") + pathname;
+  url.search = query ? `?${query}` : "";
   const response = await fetchService(url, {
     ...options,
     cache: "no-store",
@@ -138,6 +140,7 @@ export type MeetingDetails = MeetingSummary & {
   actionItems: ActionItem[];
   // Absent when the deployed API predates recording uploads.
   recordings?: Recording[];
+  summaries?: MeetingSummaryDraft[];
 };
 export type Recording = {
   id: string;
@@ -380,4 +383,81 @@ export function updateActionItem(
     method: "PATCH",
     body: JSON.stringify(changes),
   });
+}
+export type SearchResult = {
+  meetingId: string;
+  title: string;
+  startsAt: string;
+  matchType: "meeting" | "decision" | "action_item";
+  text: string;
+  itemId: string | null;
+};
+
+export function searchMeetings(
+  query: string,
+  signal?: AbortSignal,
+): Promise<{ results: SearchResult[]; truncated: boolean }> {
+  return request(`/search?q=${encodeURIComponent(query)}`, { signal });
+}
+
+export type MeetingSummaryDraft = {
+  id: string;
+  status: Transcript["status"];
+  text: string | null;
+  originalText?: string | null;
+  errorMessage: string | null;
+  reviewStatus: Transcript["reviewStatus"];
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  sourceTranscriptId: string;
+  createdAt: string;
+  drafts: ActionItemDraft[];
+};
+
+export type ActionItemDraft = {
+  actionItemId?: string | null;
+  assigneeId?: string | null;
+  dueAt?: string | null;
+  id: string;
+  description: string;
+  suggestedOwner: string | null;
+  suggestedDue: string | null;
+  reviewStatus: "pending" | "accepted" | "rejected";
+};
+
+export function generateMeetingSummary(
+  meetingId: string,
+  transcriptId: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(`/meetings/${encodeURIComponent(meetingId)}/summaries`, {
+    method: "POST",
+    body: JSON.stringify({ transcriptId }),
+  });
+}
+
+export function saveMeetingSummary(
+  meetingId: string,
+  summaryId: string,
+  text: string,
+  approved: boolean,
+  originalText: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(
+    `/meetings/${encodeURIComponent(meetingId)}/summaries/${encodeURIComponent(summaryId)}`,
+    { method: "PATCH", body: JSON.stringify({ text, approved, originalText }) },
+  );
+}
+
+export function reviewActionItemDraft(
+  meetingId: string,
+  draftId: string,
+  review:
+    | ({ reviewStatus: "accepted" } & ActionItemInput)
+    | { reviewStatus: "rejected" }
+    | ({ reviewStatus: "pending" } & Partial<ActionItemInput>),
+): Promise<{ meeting: MeetingDetails }> {
+  return request(
+    `/meetings/${encodeURIComponent(meetingId)}/action-item-drafts/${encodeURIComponent(draftId)}`,
+    { method: "PATCH", body: JSON.stringify(review) },
+  );
 }

@@ -110,3 +110,10 @@ variable "site_url" {
   description = "Website URL linked from reminder emails."
   type        = string
 }
+
+variable "bedrock_model_id" {
+  type = string
+}
+variable "bedrock_model_arn" {
+  type = string
+}
