@@ -328,7 +328,7 @@ def _meeting_details(cur, meeting, user_id):
     meeting["participants"] = [dict(row) for row in cur.fetchall()]
     cur.execute(
         """SELECT d.id, d.description, d.author_id AS "authorId", u.display_name AS "authorName",
-            d.created_at AS "createdAt" FROM decisions d JOIN users u ON u.id = d.author_id
+            d.created_at AS "createdAt", d.updated_at AS "updatedAt" FROM decisions d JOIN users u ON u.id = d.author_id
             WHERE d.meeting_id = %s ORDER BY d.created_at, d.id""",
         (meeting["id"],),
     )
