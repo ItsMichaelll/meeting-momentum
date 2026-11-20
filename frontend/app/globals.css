@@ -1929,6 +1929,19 @@ svg {
   color: var(--muted);
   font-size: 12px;
 }
+.decision-edit {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--blue-dark);
+  font-size: inherit;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.decision-edit:hover {
+  color: #0d4e94;
+}
 .recording-upload {
   display: grid;
   gap: 12px;

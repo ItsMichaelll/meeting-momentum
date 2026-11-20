@@ -5,6 +5,7 @@ PGPASSWORD/PGDATABASE settings. The fixture schema is removed after the suite.
 """
 
 import base64
+from datetime import datetime
 import importlib.util
 import io
 import json
@@ -14,6 +15,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
+
+from flask import testing
 
 BACKEND = Path(__file__).resolve().parents[1]
 RUN_DATABASE = os.environ.get("MM_RUN_DATABASE_TESTS") == "true"
@@ -942,6 +945,8 @@ class ApiPermissionTests(unittest.TestCase):
             ("PATCH", f"/meetings/{MEETING}/recordings/{ITEM}"),
             ("POST", f"/meetings/{MEETING}/recordings/{ITEM}/transcripts"),
             ("PATCH", f"/meetings/{MEETING}/transcripts/{ITEM}"),
+            ("POST", f"/meetings/{MEETING}/decisions"),
+            ("PATCH", f"/meetings/{MEETING}/decisions/{ITEM}"),
             ("GET", "/action-items"),
             ("PATCH", "/action-items/" + ITEM),
         ]:
@@ -1163,6 +1168,195 @@ class ApiPermissionTests(unittest.TestCase):
             self.scalar("SELECT status FROM action_items WHERE id=%s", (ITEM,)), "open"
         )
 
+    def decision_path(self, decision_id=None, meeting=MEETING):
+        path = f"/meetings/{meeting}/decisions"
+        return f"{path}/{decision_id}" if decision_id else path
+
+    def add_decision(self, description="Ship on Friday", subject="owner"):
+        return self.call(
+            "POST", self.decision_path(), subject, {"description": description}
+        )
+
+    def test_owner_records_decision_with_author_time_and_meeting(self):
+        status, data = self.add_decision("  Ship on Friday  ")
+        self.assertEqual(status, 201)
+        self.assertEqual(len(data["meeting"]["decisions"]), 1)
+        decision = data["meeting"]["decisions"][0]
+        self.assertEqual(decision["description"], "Ship on Friday")
+        self.assertEqual(decision["authorId"], OWNER)
+        self.assertEqual(decision["authorName"], "Owner")
+        self.assertIsNotNone(datetime.fromisoformat(decision["createdAt"]).tzinfo)
+        self.assertEqual(
+            self.scalar(
+                "SELECT meeting_id::text FROM decisions WHERE id = %s",
+                (decision["id"],),
+            ),
+            MEETING,
+        )
+
+    def test_owner_edits_decision_without_changing_author_or_recorded_time(self):
+        _, created = self.add_decision("Original")
+        before = created["meeting"]["decisions"][0]
+        status, data = self.call(
+            "PATCH",
+            self.decision_path(before["id"]),
+            "owner",
+            {"description": " Revised "},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["meeting"]["decisions"]), 1)
+        after = data["meeting"]["decisions"][0]
+        self.assertEqual(after["description"], "Revised")
+        for field in ("id", "authorId", "authorName", "createdAt"):
+            self.assertEqual(after[field], before[field])
+
+    def test_decisions_persist_for_later_requests_and_participants(self):
+        self.add_decision("First")
+        self.add_decision("Second")
+        # Every call is a new request, as after a refresh or signing in again.
+        for subject in ("owner", "member"):
+            _, data = self.call("GET", f"/meetings/{MEETING}", subject)
+            self.assertEqual(
+                [d["description"] for d in data["meeting"]["decisions"]],
+                ["First", "Second"],
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 2)
+
+    def test_decisions_belong_to_their_own_meeting(self):
+        self.add_decision("Ours")
+        _, theirs = self.call(
+            "POST",
+            self.decision_path(meeting=OTHER_MEETING),
+            "other-owner",
+            {"description": "Theirs"},
+        )
+        theirs_id = theirs["meeting"]["decisions"][0]["id"]
+        _, ours = self.call("GET", f"/meetings/{MEETING}")
+        self.assertEqual(
+            [d["description"] for d in ours["meeting"]["decisions"]], ["Ours"]
+        )
+        # A decision cannot be changed through a different meeting's URL.
+        for meeting in (MEETING, OTHER_MEETING):
+            with self.subTest(meeting=meeting):
+                status, _ = self.call(
+                    "PATCH",
+                    self.decision_path(theirs_id, meeting),
+                    "owner",
+                    {"description": "Hijacked"},
+                )
+                self.assertEqual(status, 404)
+        self.assertEqual(
+            self.scalar("SELECT description FROM decisions WHERE id = %s", (theirs_id,)),
+            "Theirs",
+        )
+        self.assertEqual(
+            self.call("PATCH", self.decision_path(str(uuid4())), "owner",
+                      {"description": "Nothing here"})[0],
+            404,
+        )
+        self.assertEqual(
+            self.call("PATCH", self.decision_path("not-a-uuid"), "owner",
+                      {"description": "Bad id"})[0],
+            400,
+        )
+
+    def test_empty_or_invalid_decisions_are_rejected(self):
+        _, created = self.add_decision("Keep me")
+        decision_id = created["meeting"]["decisions"][0]["id"]
+        for body in [
+            {},
+            {"description": ""},
+            {"description": "   \n\t"},
+            {"description": None},
+            {"description": 42},
+            {"description": ["text"]},
+            {"description": "x" * 2001},
+            {"description": "bad\x00text"},
+            {"description": "Fine", "authorId": MEMBER},
+            {"description": "Fine", "createdAt": "2020-01-01T00:00:00Z"},
+            {"description": "Fine", "meetingId": OTHER_MEETING},
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(
+                    self.call("POST", self.decision_path(), "owner", body)[0], 400
+                )
+                self.assertEqual(
+                    self.call(
+                        "PATCH", self.decision_path(decision_id), "owner", body
+                    )[0],
+                    400,
+                )
+        for raw in ["{", "null", "[]"]:
+            request = event("POST", self.decision_path())
+            request["body"] = raw
+            self.assertEqual(
+                self.handler.lambda_handler(request, None)["statusCode"], 400
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
+        self.assertEqual(self.scalar("SELECT description FROM decisions"), "Keep me")
+        # The limit itself is allowed.
+        self.assertEqual(self.add_decision("x" * 2000)[0], 201)
+
+    def test_only_meeting_owner_can_record_or_edit_decisions(self):
+        _, created = self.add_decision("Original")
+        decision_id = created["meeting"]["decisions"][0]["id"]
+        for subject, expected in (
+            ("member", 403),
+            ("outsider", 404),
+            ("other-owner", 404),
+        ):
+            with self.subTest(subject=subject):
+                self.assertEqual(self.add_decision("Intruder", subject)[0], expected)
+                self.assertEqual(
+                    self.call(
+                        "PATCH",
+                        self.decision_path(decision_id),
+                        subject,
+                        {"description": "Changed"},
+                    )[0],
+                    expected,
+                )
+        # Permission is checked before the body, so an unauthorized empty
+        # request is a 403, not a validation error.
+        self.assertEqual(self.add_decision("", "member")[0], 403)
+        for method, path in (
+            ("POST", self.decision_path()),
+            ("PATCH", self.decision_path(decision_id)),
+        ):
+            request = event(method, path, body={"description": "Forged"})
+            request["requestContext"] = {}
+            request["headers"] = {"X-Auth-Token": "forged-token"}
+            self.assertEqual(
+                self.handler.lambda_handler(request, None)["statusCode"], 401
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
+        self.assertEqual(self.scalar("SELECT description FROM decisions"), "Original")
+        # Participants can still read them.
+        _, seen = self.call("GET", f"/meetings/{MEETING}", "member")
+        self.assertFalse(seen["meeting"]["canManage"])
+        self.assertEqual(len(seen["meeting"]["decisions"]), 1)
+
+    def test_decisions_cannot_change_while_meeting_is_being_deleted(self):
+        _, created = self.add_decision("Original")
+        decision_id = created["meeting"]["decisions"][0]["id"]
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE meetings SET deletion_started_at = now() WHERE id = %s",
+                (MEETING,),
+            )
+        self.assertEqual(self.add_decision("More")[0], 409)
+        self.assertEqual(
+            self.call(
+                "PATCH",
+                self.decision_path(decision_id),
+                "owner",
+                {"description": "Changed"},
+            )[0],
+            409,
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
+        self.assertEqual(self.scalar("SELECT description FROM decisions"), "Original")
+
     def test_directory_only_exposes_display_names_and_ids(self):
         status, data = self.call("GET", "/users")
         self.assertEqual(status, 200)
@@ -1344,6 +1538,20 @@ class ApiPermissionTests(unittest.TestCase):
                         self.call("PATCH", "/meetings/" + MEETING, subject, body)[0],
                         expected,
                     )
+
+    def test_meeting_details_include_existing_decisions_and_assignment_names(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO decisions(meeting_id,author_id,description) VALUES(%s,%s,%s)",
+                (MEETING, OWNER, "Recorded decision"),
+            )
+        status, data = self.call("GET", "/meetings/" + MEETING, "member")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            data["meeting"]["decisions"][0]["description"], "Recorded decision"
+        )
+        self.assertEqual(data["meeting"]["decisions"][0]["authorName"], "Owner")
+        self.assertEqual(data["meeting"]["actionItems"][0]["assigneeName"], "Member")
 
     def test_meeting_details_include_existing_decisions_and_assignment_names(self):
         with self.db, self.db.cursor() as cur:

@@ -4,8 +4,6 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  createDecision,
-  updateDecision,
   deleteMeeting,
   fetchMeeting,
   fetchUsers,
@@ -18,6 +16,7 @@ import { meetingChanges } from "../lib/meeting-changes";
 import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
+import {MeetingDecisions} from "./meeting-decisions"
 import { MeetingForm } from "./meeting-form";
 import { MeetingRecordings } from "./meeting-recordings";
 import { SuccessNotice } from "./success-notice";
@@ -215,6 +214,7 @@ function MeetingDetailView({
           </section>
           <MeetingNotes meeting={meeting} onChange={onChange} />
           <MeetingRecordings meeting={meeting} onChange={onChange} />
+          <MeetingDecisions meeting={meeting} onChange={onChange} />
           <section
             className="meeting-section"
             aria-labelledby="decisions-heading"
