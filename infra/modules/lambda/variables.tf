@@ -80,3 +80,10 @@ variable "transcribe_vocabulary_name" {
   description = "Custom vocabulary applied to transcription jobs."
   type        = string
 }
+
+variable "bedrock_model_id" {
+  type = string
+}
+variable "bedrock_model_arn" {
+  type = string
+}

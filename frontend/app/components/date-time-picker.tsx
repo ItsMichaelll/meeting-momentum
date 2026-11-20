@@ -195,7 +195,11 @@ export function DateTimePicker({
       >
         <div className="date-picker-heading">
           <h2 id={`${id}-heading`}>
-            {label === "Starts" ? "Start date & time" : "End date & time"}
+            {label === "Due"
+              ? "Due date & time"
+              : label === "Starts"
+                ? "Start date & time"
+                : "End date & time"}
           </h2>
           <CloseButton
             label="Close date picker"

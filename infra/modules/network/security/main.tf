@@ -49,3 +49,30 @@ resource "aws_vpc_endpoint" "transcribe" {
     Name = "${var.name}-transcribe"
   }
 }
+
+# Model generation runs in a separate Lambda. Both calls stay inside the VPC.
+resource "aws_security_group" "ai_endpoints" {
+  name_prefix = "${var.name}-ai-"
+  description = "Private Bedrock and Lambda API access from application functions"
+  vpc_id      = var.vpc_id
+}
+
+data "aws_vpc_endpoint_service" "ai" {
+  for_each     = toset(["bedrock-runtime", "lambda"])
+  service      = each.key
+  service_type = "Interface"
+}
+
+resource "aws_vpc_endpoint" "ai" {
+  for_each          = data.aws_vpc_endpoint_service.ai
+  vpc_id            = var.vpc_id
+  service_name      = each.value.service_name
+  vpc_endpoint_type = "Interface"
+  subnet_ids = [
+    for index, id in var.subnet_ids : id
+    if contains(each.value.availability_zones, var.subnet_azs[index])
+  ]
+  security_group_ids  = [aws_security_group.ai_endpoints.id]
+  private_dns_enabled = true
+  tags                = { Name = "${var.name}-${each.key}" }
+}
