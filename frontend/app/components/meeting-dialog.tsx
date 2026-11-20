@@ -7,11 +7,13 @@ export function MeetingDialog({
   title,
   pending,
   onClose,
+  closeLabel = "Close meeting form",
   children,
 }: {
   title: string;
   pending: boolean;
   onClose: () => void;
+  closeLabel?: string;
   children: ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -35,11 +37,7 @@ export function MeetingDialog({
     >
       <div className="meeting-dialog-heading">
         <h2 id="meeting-dialog-title">{title}</h2>
-        <CloseButton
-          label="Close meeting form"
-          disabled={pending}
-          onClick={onClose}
-        />
+        <CloseButton label={closeLabel} disabled={pending} onClick={onClose} />
       </div>
       {children}
     </dialog>
