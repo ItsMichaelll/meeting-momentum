@@ -942,6 +942,7 @@ class ApiPermissionTests(unittest.TestCase):
             ("PATCH", f"/meetings/{MEETING}/recordings/{ITEM}"),
             ("POST", f"/meetings/{MEETING}/recordings/{ITEM}/transcripts"),
             ("PATCH", f"/meetings/{MEETING}/transcripts/{ITEM}"),
+            ("POST", f"/meetings/{MEETING}/action-items"),
             ("GET", "/action-items"),
             ("PATCH", "/action-items/" + ITEM),
         ]:
@@ -1161,6 +1162,130 @@ class ApiPermissionTests(unittest.TestCase):
             self.assertEqual(self.call("PATCH", path, "member", body)[0], 400)
         self.assertEqual(
             self.scalar("SELECT status FROM action_items WHERE id=%s", (ITEM,)), "open"
+        )
+
+    def test_owner_creates_item_that_assignee_sees_with_full_details(self):
+        path = f"/meetings/{MEETING}/action-items"
+        status, data = self.call(
+            "POST",
+            path,
+            body={
+                "description": "  Draft the budget  ",
+                "assigneeId": MEMBER,
+                "dueAt": "2026-12-05T17:00:00Z",
+            },
+        )
+        self.assertEqual(status, 201)
+        created = next(
+            i for i in data["meeting"]["actionItems"] if i["id"] != ITEM
+        )
+        self.assertEqual(created["description"], "Draft the budget")
+        self.assertEqual(created["status"], "open")
+        self.assertEqual(created["createdById"], OWNER)
+        _, mine = self.call("GET", "/action-items", "member")
+        item = next(i for i in mine["actionItems"] if i["id"] == created["id"])
+        for field, value in {
+            "meetingTitle": "Our meeting",
+            "assigneeName": "Member",
+            "createdByName": "Owner",
+            "assignedToMe": True,
+            "createdByMe": False,
+            "canUpdateProgress": True,
+            "canManage": False,
+        }.items():
+            self.assertEqual(item[field], value)
+        self.assertTrue(item["dueAt"].startswith("2026-12-05T17:00:00"))
+        _, owned = self.call("GET", "/action-items", "owner")
+        item = next(i for i in owned["actionItems"] if i["id"] == created["id"])
+        self.assertTrue(item["createdByMe"] and item["canManage"])
+        self.assertFalse(item["assignedToMe"])
+        # The owner may also assign work to themselves.
+        status, _ = self.call(
+            "POST",
+            path,
+            body={
+                "description": "Book a room",
+                "assigneeId": OWNER,
+                "dueAt": "2026-12-06T09:00:00-05:00",
+            },
+        )
+        self.assertEqual(status, 201)
+
+    def test_only_owner_creates_items_for_invited_people(self):
+        path = f"/meetings/{MEETING}/action-items"
+        valid = {
+            "description": "Follow up",
+            "assigneeId": MEMBER,
+            "dueAt": "2026-12-05T17:00:00Z",
+        }
+        for subject, expected in [
+            ("member", 403),
+            ("outsider", 404),
+            ("other-owner", 404),
+        ]:
+            self.assertEqual(self.call("POST", path, subject, valid)[0], expected)
+        for body in [
+            {**valid, "assigneeId": OUTSIDER},
+            {**valid, "assigneeId": str(uuid4())},
+            {**valid, "assigneeId": None},
+            {**valid, "description": "   "},
+            {**valid, "description": "x" * 2001},
+            {**valid, "dueAt": None},
+            {**valid, "dueAt": "2026-12-05T17:00:00"},
+            {**valid, "status": "completed"},
+            {**valid, "createdBy": MEMBER},
+        ]:
+            self.assertEqual(self.call("POST", path, body=body)[0], 400, body)
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE meetings SET deletion_started_at = now() WHERE id = %s",
+                (MEETING,),
+            )
+        self.assertEqual(self.call("POST", path, body=valid)[0], 409)
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+
+    def test_owner_edits_reassigns_cancels_and_restores_items(self):
+        path = "/action-items/" + ITEM
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO meeting_participants(meeting_id,user_id) VALUES(%s,%s)",
+                (MEETING, OUTSIDER),
+            )
+        status, data = self.call(
+            "PATCH",
+            path,
+            body={
+                "description": "Revised work",
+                "assigneeId": OUTSIDER,
+                "dueAt": "2026-12-10T12:00:00Z",
+            },
+        )
+        self.assertEqual(status, 200)
+        item = data["actionItem"]
+        self.assertEqual(
+            (item["description"], item["assigneeId"], item["assigneeName"]),
+            ("Revised work", OUTSIDER, "Outsider"),
+        )
+        self.assertEqual(
+            self.call("GET", "/action-items", "member")[1]["actionItems"], []
+        )
+        # Reassigning to someone not invited is rejected.
+        self.assertEqual(
+            self.call("PATCH", path, body={"assigneeId": OTHER_OWNER})[0], 400
+        )
+        # The owner reports no progress for someone else.
+        self.assertEqual(self.call("PATCH", path, body={"progressNotes": "x"})[0], 400)
+        _, cancelled = self.call("PATCH", path, body={"status": "cancelled"})
+        self.assertEqual(cancelled["actionItem"]["status"], "cancelled")
+        self.assertFalse(cancelled["actionItem"]["canUpdateProgress"])
+        self.assertEqual(
+            self.call("PATCH", path, "outsider", {"status": "completed"})[0], 409
+        )
+        self.assertEqual(self.call("PATCH", path, body={"status": "in_progress"})[0], 409)
+        _, restored = self.call("PATCH", path, body={"status": "open"})
+        self.assertEqual(restored["actionItem"]["status"], "open")
+        self.assertEqual(
+            self.call("PATCH", path, "outsider", {"status": "completed"})[0], 200
         )
 
     def test_directory_only_exposes_display_names_and_ids(self):
