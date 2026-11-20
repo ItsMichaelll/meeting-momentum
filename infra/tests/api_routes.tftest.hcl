@@ -45,7 +45,7 @@ run "application_routes_require_cognito" {
     ])
     error_message = "A required profile/permission endpoint is missing."
   }
-    assert {
+  assert {
     condition = (
       contains(keys(jsondecode(aws_api_gateway_rest_api.this.body).paths["/search"]), "get") &&
       !contains(keys(jsondecode(aws_api_gateway_rest_api.this.body).paths["/search"]), "post") &&
