@@ -40,7 +40,7 @@ run "application_routes_require_cognito" {
 
   assert {
     condition = alltrue([
-      for path in ["/profile", "/meetings", "/meetings/{meetingId}", "/meetings/{meetingId}/participants", "/meetings/{meetingId}/participants/{userId}", "/meetings/{meetingId}/action-items", "/meetings/{meetingId}/recordings", "/meetings/{meetingId}/recordings/{fileId}", "/meetings/{meetingId}/recordings/{fileId}/transcripts", "/meetings/{meetingId}/transcripts/{transcriptId}", "/users", "/action-items", "/action-items/{itemId}"] :
+      for path in ["/profile", "/meetings", "/meetings/{meetingId}", "/meetings/{meetingId}/participants", "/meetings/{meetingId}/participants/{userId}", "/meetings/{meetingId}/action-items", "/meetings/{meetingId}/recordings", "/meetings/{meetingId}/recordings/{fileId}", "/meetings/{meetingId}/recordings/{fileId}/transcripts", "/meetings/{meetingId}/transcripts/{transcriptId}", "/meetings/{meetingId}/decisions", "/meetings/{meetingId}/decisions/{decisionId}", "/users", "/action-items", "/action-items/{itemId}"] :
       contains(keys(jsondecode(aws_api_gateway_rest_api.this.body).paths), path)
     ])
     error_message = "A required profile/permission endpoint is missing."

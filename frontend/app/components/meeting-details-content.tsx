@@ -21,6 +21,7 @@ import { ActionItemForm } from "./action-item-form";
 import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
+import { MeetingDecisions } from "./meeting-decisions";
 import { MeetingForm } from "./meeting-form";
 import { MeetingRecordings } from "./meeting-recordings";
 import { SuccessNotice } from "./success-notice";
@@ -218,32 +219,7 @@ function MeetingDetailView({
           </section>
           <MeetingNotes meeting={meeting} onChange={onChange} />
           <MeetingRecordings meeting={meeting} onChange={onChange} />
-          <section
-            className="meeting-section"
-            aria-labelledby="decisions-heading"
-          >
-            <div className="meeting-section-heading">
-              <h2 id="decisions-heading">Decisions</h2>
-              <span className="meeting-count">{meeting.decisions.length}</span>
-            </div>
-            {meeting.decisions.length ? (
-              <ul className="meeting-record-list">
-                {meeting.decisions.map((decision) => (
-                  <li key={decision.id}>
-                    <p className="meeting-text">{decision.description}</p>
-                    <p className="meeting-record-meta">
-                      {decision.authorName} ·{" "}
-                      <time dateTime={decision.createdAt}>
-                        {dateTime(decision.createdAt)}
-                      </time>
-                    </p>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="meeting-empty-copy">No decisions recorded yet.</p>
-            )}
-          </section>
+          <MeetingDecisions meeting={meeting} onChange={onChange} />
           <MeetingActionItems meeting={meeting} onChange={onChange} />
         </div>
         <aside className="meeting-side-column">
