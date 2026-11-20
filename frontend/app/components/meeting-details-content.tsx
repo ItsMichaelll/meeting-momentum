@@ -16,9 +16,11 @@ import { meetingChanges } from "../lib/meeting-changes";
 import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
+import {MeetingDecisions} from "./meeting-decisions"
 import { MeetingForm } from "./meeting-form";
 import { MeetingRecordings } from "./meeting-recordings";
 import { SuccessNotice } from "./success-notice";
+import { useUploadsInProgress } from "./upload-provider";
 
 const dateTime = (value: string) =>
   new Date(value).toLocaleString(undefined, {
@@ -101,8 +103,15 @@ function MeetingDetailView({
       );
       deletingRef.current = false;
       setDeletePending(false);
+      // A partial failure leaves the meeting marked as deleting; show that
+      // state so the owner can retry from the page.
+      fetchMeeting(meeting.id).then(
+        (data) => onChange(data.meeting),
+        () => undefined,
+      );
     }
   }
+  const uploading = useUploadsInProgress(meeting.id);
   const [editing, setEditing] = useState(false);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState("");
@@ -124,15 +133,17 @@ function MeetingDetailView({
       </Link>
       <header className="meeting-detail-heading">
         <div>
-          <span className={`meeting-status status-${meeting.status}`}>
-            {statusLabel(meeting.status)}
+          <span
+            className={`meeting-status status-${meeting.deleting ? "deleting" : meeting.status}`}
+          >
+            {meeting.deleting ? "Deleting…" : statusLabel(meeting.status)}
           </span>
           <h1>{meeting.title}</h1>
           {meeting.description && (
             <p className="meeting-description">{meeting.description}</p>
           )}
         </div>
-        {meeting.canManage && (
+        {meeting.canManage && !meeting.deleting && (
           <div className="meeting-manage-actions">
             <button
               type="button"
@@ -147,6 +158,12 @@ function MeetingDetailView({
             <button
               type="button"
               className="button button-danger-outline"
+              disabled={uploading}
+              title={
+                uploading
+                  ? "Wait for the recording upload to finish."
+                  : undefined
+              }
               onClick={() => {
                 setDeleteError("");
                 setDeleting(true);
@@ -157,6 +174,26 @@ function MeetingDetailView({
           </div>
         )}
       </header>
+      {meeting.deleting && (
+        <div className="auth-alert meeting-deleting-notice" role="status">
+          <p>
+            This meeting is being deleted and can&apos;t be changed.
+            {meeting.canManage &&
+              " Some recordings couldn't be removed yet; retry to finish."}
+          </p>
+          {meeting.canManage && (
+            <button
+              type="button"
+              className="button button-danger"
+              disabled={deletePending}
+              onClick={() => void removeMeeting()}
+            >
+              {deletePending ? "Deleting…" : "Retry deletion"}
+            </button>
+          )}
+          {!deleting && deleteError && <p role="alert">{deleteError}</p>}
+        </div>
+      )}
       {notice && (
         <SuccessNotice
           className="meeting-confirmation"
@@ -177,32 +214,7 @@ function MeetingDetailView({
           </section>
           <MeetingNotes meeting={meeting} onChange={onChange} />
           <MeetingRecordings meeting={meeting} onChange={onChange} />
-          <section
-            className="meeting-section"
-            aria-labelledby="decisions-heading"
-          >
-            <div className="meeting-section-heading">
-              <h2 id="decisions-heading">Decisions</h2>
-              <span className="meeting-count">{meeting.decisions.length}</span>
-            </div>
-            {meeting.decisions.length ? (
-              <ul className="meeting-record-list">
-                {meeting.decisions.map((decision) => (
-                  <li key={decision.id}>
-                    <p className="meeting-text">{decision.description}</p>
-                    <p className="meeting-record-meta">
-                      {decision.authorName} ·{" "}
-                      <time dateTime={decision.createdAt}>
-                        {dateTime(decision.createdAt)}
-                      </time>
-                    </p>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="meeting-empty-copy">No decisions recorded yet.</p>
-            )}
-          </section>
+          <MeetingDecisions meeting={meeting} onChange={onChange} />
           <section
             className="meeting-section"
             aria-labelledby="action-items-heading"
@@ -408,7 +420,7 @@ function MeetingNotes({
       aria-labelledby="notes-heading"
     >
       <h2 id="notes-heading">Notes</h2>
-      {meeting.canManage ? (
+      {meeting.canManage && !meeting.deleting ? (
         <form
           className="auth-form"
           onSubmit={(event) => {

@@ -25,6 +25,13 @@ MAX_RECORDING_BYTES = 2 * 1024**3
 UPLOAD_FORM_SECONDS = 15 * 60
 # Several hours of speech; far below API Gateway's request size limit.
 MAX_TRANSCRIPT_CHARS = 500_000
+MAX_REASON_CHARS = 500
+MAX_DECISION_CHARS = 2000
+# A new attempt's start request may still be in flight for this long, so its
+# job can't yet be looked up; checking sooner could start a duplicate job.
+TRANSCRIPTION_START_GRACE = "1 minute"
+START_FAILED_MESSAGE = "Transcription couldn't start. Please try again."
+DELETING_MESSAGE = "This meeting is being deleted and can't be changed."
 
 
 def _transcribe():
@@ -125,7 +132,8 @@ PROFILE_COLUMNS = '''id, display_name AS "displayName", email,
     user_type AS "userType", notification_email AS "notificationEmail",
     notifications_enabled AS "notificationsEnabled"'''
 MEETING_COLUMNS = """m.id, m.owner_id AS "ownerId", m.title, m.description,
-    m.agenda, m.notes, m.starts_at AS "startsAt", m.ends_at AS "endsAt", m.status"""
+    m.agenda, m.notes, m.starts_at AS "startsAt", m.ends_at AS "endsAt", m.status,
+    (m.deletion_started_at IS NOT NULL) AS deleting"""
 ACTION_COLUMNS = '''a.id, a.meeting_id AS "meetingId", a.assignee_id AS "assigneeId",
     a.description, a.due_at AS "dueAt", a.status, a.progress_notes AS "progressNotes",
     a.completed_at AS "completedAt"'''
@@ -196,7 +204,7 @@ def _timestamp(value, label):
         ) from None
 
 
-def _meeting(cur, meeting_id, user_id, owner_only=False, lock=False):
+def _meeting(cur, meeting_id, user_id, owner_only=False, lock=False, editing=False):
     cur.execute(
         f"""SELECT {MEETING_COLUMNS},
                 (m.owner_id = %s) AS "canManage",
@@ -210,6 +218,8 @@ def _meeting(cur, meeting_id, user_id, owner_only=False, lock=False):
         raise ApiError(404, "Meeting not found or you don't have access.")
     if owner_only and not meeting["canManage"]:
         raise ApiError(403, "Only this meeting's owner can make that change.")
+    if editing and meeting["deleting"]:
+        raise ApiError(409, DELETING_MESSAGE)
     meeting = dict(meeting)
     meeting.pop("member")
     return meeting
@@ -318,7 +328,7 @@ def _meeting_details(cur, meeting, user_id):
     meeting["participants"] = [dict(row) for row in cur.fetchall()]
     cur.execute(
         """SELECT d.id, d.description, d.author_id AS "authorId", u.display_name AS "authorName",
-            d.created_at AS "createdAt" FROM decisions d JOIN users u ON u.id = d.author_id
+            d.created_at AS "createdAt", d.updated_at AS "updatedAt" FROM decisions d JOIN users u ON u.id = d.author_id
             WHERE d.meeting_id = %s ORDER BY d.created_at, d.id""",
         (meeting["id"],),
     )
@@ -361,11 +371,145 @@ def _meeting_details(cur, meeting, user_id):
     return response(200, {"meeting": meeting})
 
 
+def _clock(seconds):
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        total = 0
+    return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
+
+
+def _speaker(label):
+    # Transcribe numbers speakers from spk_0; people expect Speaker 1.
+    if isinstance(label, str) and label.startswith("spk_"):
+        try:
+            return f"Speaker {int(label[4:]) + 1}: "
+        except ValueError:
+            pass
+    return f"{label}: " if isinstance(label, str) and label else ""
+
+
+def transcript_text(output):
+    """Readable text with timestamps and speakers when Transcribe provides them."""
+    results = output.get("results") or {}
+    lines = []
+    for segment in results.get("audio_segments") or []:
+        text = (segment.get("transcript") or "").strip()
+        if text:
+            lines.append(
+                f"[{_clock(segment.get('start_time'))}] "
+                f"{_speaker(segment.get('speaker_label'))}{text}"
+            )
+    if lines:
+        return "\n".join(lines)
+    return " ".join(
+        (item.get("transcript") or "").strip()
+        for item in results.get("transcripts") or []
+    ).strip()
+
+
+def _settle_transcription(cur, attempt, job_status, failure_reason=""):
+    """Save a finished job's outcome; `attempt` is its locked ai_results row."""
+    if job_status == "COMPLETED":
+        stored = _s3().get_object(
+            Bucket=attempt["result_s3_bucket"], Key=attempt["result_s3_key"]
+        )
+        text = transcript_text(json.loads(stored["Body"].read()))
+        if text:
+            cur.execute(
+                """UPDATE ai_results SET processing_status = 'succeeded',
+                    result_text = %s WHERE id = %s""",
+                (text, attempt["id"]),
+            )
+            return
+        message = "No speech was detected in this recording."
+    else:
+        reason = (failure_reason or "").strip()
+        message = (
+            f"Transcription failed: {reason}"[:MAX_REASON_CHARS]
+            if reason
+            else "Transcription failed. Please try again."
+        )
+    cur.execute(
+        """UPDATE ai_results SET processing_status = 'failed',
+            error_message = %s WHERE id = %s""",
+        (message, attempt["id"]),
+    )
+
+
+UNFINISHED_ATTEMPT_COLUMNS = """id, processing_status, external_job_id,
+    result_s3_bucket, result_s3_key,
+    (processing_status = 'queued'
+        AND created_at > now() - interval '%s') AS starting""" % TRANSCRIPTION_START_GRACE
+
+
+def _check_transcription(cur, attempt):
+    """Ask Transcribe about an unfinished attempt, in case its completion event
+    was missed or its start response was lost.
+
+    Returns "running", "settled" (finished; outcome saved) or "missing" (AWS
+    never accepted it; marked failed). Never starts a job.
+    """
+    if attempt["starting"]:
+        return "running"
+    try:
+        job = _transcribe().get_transcription_job(
+            TranscriptionJobName=attempt["external_job_id"]
+        )["TranscriptionJob"]
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "NotFoundException":
+            logger.warning("Transcription status check failed (%s)", type(error).__name__)
+            raise ApiError(
+                503, "We couldn't check this transcription's status. Please try again."
+            ) from None
+        cur.execute(
+            """UPDATE ai_results SET processing_status = 'failed', error_message = %s
+                WHERE id = %s""",
+            (START_FAILED_MESSAGE, attempt["id"]),
+        )
+        return "missing"
+    except BotoCoreError as error:
+        logger.warning("Transcription status check failed (%s)", type(error).__name__)
+        raise ApiError(
+            503, "We couldn't check this transcription's status. Please try again."
+        ) from None
+    status = job.get("TranscriptionJobStatus")
+    if status in ("COMPLETED", "FAILED"):
+        _settle_transcription(cur, attempt, status, job.get("FailureReason") or "")
+        return "settled"
+    if attempt["processing_status"] == "queued":
+        # AWS did accept the start request whose response was lost.
+        cur.execute(
+            "UPDATE ai_results SET processing_status = 'processing' WHERE id = %s",
+            (attempt["id"],),
+        )
+    return "running"
+
+
 def _start_transcription(cur, meeting_id, recording, user_id):
     result_id = str(uuid4())
     job_name = f"mm-{result_id}"
     output_bucket = os.environ["TRANSCRIPT_BUCKET"]
     output_key = f"meetings/{meeting_id}/transcripts/{result_id}.json"
+    # Save the attempt and commit before calling AWS. If the response is lost
+    # (timeout, dropped connection), this job name is how a later check learns
+    # whether AWS accepted it, instead of starting a second paid job.
+    cur.execute(
+        """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
+            input_file_id, external_job_id, processing_status, result_s3_bucket,
+            result_s3_key)
+            VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, %s, 'queued', %s, %s)""",
+        (
+            result_id,
+            meeting_id,
+            user_id,
+            recording["id"],
+            job_name,
+            output_bucket,
+            output_key,
+        ),
+    )
+    cur.connection.commit()
     try:
         _transcribe().start_transcription_job(
             TranscriptionJobName=job_name,
@@ -382,36 +526,31 @@ def _start_transcription(cur, meeting_id, recording, user_id):
                 "MaxSpeakerLabels": 10,
             },
         )
-    except (ClientError, BotoCoreError) as error:
-        # Keep the upload; the owner can retry from the meeting page.
-        logger.error("Transcription job did not start (%s)", type(error).__name__)
-        cur.execute(
-            """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
-                input_file_id, processing_status, error_message)
-                VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, 'failed', %s)""",
-            (
-                result_id,
-                meeting_id,
-                user_id,
-                recording["id"],
-                "Transcription couldn't start. Please try again.",
-            ),
+    except ClientError as error:
+        # ConflictException means a job with this name exists: botocore's own
+        # retry found the job an earlier, timed-out attempt had started.
+        if error.response.get("Error", {}).get("Code") != "ConflictException":
+            # AWS answered and refused, so no job exists. Keep the upload;
+            # the owner can retry from the meeting page.
+            logger.error("Transcription job did not start (%s)", "ClientError")
+            cur.execute(
+                """UPDATE ai_results SET processing_status = 'failed',
+                    error_message = %s WHERE id = %s AND processing_status = 'queued'""",
+                (START_FAILED_MESSAGE, result_id),
+            )
+            return
+    except BotoCoreError as error:
+        # AWS may have accepted the job before the response was lost. Leave the
+        # attempt queued; its completion event or a status check settles it.
+        logger.warning(
+            "Transcription start outcome unknown (%s)", type(error).__name__
         )
         return
+    # The completion event may already have settled a very short job.
     cur.execute(
-        """INSERT INTO ai_results (id, meeting_id, requested_by, kind, service,
-            input_file_id, external_job_id, processing_status, result_s3_bucket,
-            result_s3_key)
-            VALUES (%s, %s, %s, 'transcript', 'transcribe', %s, %s, 'processing', %s, %s)""",
-        (
-            result_id,
-            meeting_id,
-            user_id,
-            recording["id"],
-            job_name,
-            output_bucket,
-            output_key,
-        ),
+        """UPDATE ai_results SET processing_status = 'processing'
+            WHERE id = %s AND processing_status = 'queued'""",
+        (result_id,),
     )
 
 
@@ -427,16 +566,23 @@ def _retry_transcription(cur, meeting, file_id, user_id):
     if not recording:
         raise ApiError(404, "Recording not found.")
     cur.execute(
-        """SELECT processing_status FROM ai_results
+        f"""SELECT {UNFINISHED_ATTEMPT_COLUMNS} FROM ai_results
             WHERE input_file_id = %s AND kind = 'transcript'
-            ORDER BY created_at DESC, id DESC LIMIT 1""",
+            ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE""",
         (recording["id"],),
     )
     latest = cur.fetchone()
-    if latest and latest["processing_status"] != "failed":
-        raise ApiError(
-            409, "This recording already has a transcript or one in progress."
-        )
+    if latest and latest["processing_status"] == "succeeded":
+        raise ApiError(409, "This recording already has a transcript.")
+    if latest and latest["processing_status"] in ("queued", "processing"):
+        # The completion event may have been missed, so ask AWS before
+        # rejecting; a finished job is saved, never transcribed again.
+        outcome = _check_transcription(cur, latest)
+        if outcome == "running":
+            cur.connection.commit()  # Keep a queued -> processing correction.
+            raise ApiError(409, "This recording's transcription is still in progress.")
+        if outcome == "settled":
+            return _meeting_details(cur, meeting, user_id)
     _start_transcription(cur, meeting["id"], recording, user_id)
     return _meeting_details(cur, meeting, user_id)
 
@@ -619,7 +765,8 @@ def _participants(cur, event, method, meeting, user_id=None):
 
 def _update_action(cur, event, item_id, profile):
     cur.execute(
-        f"""SELECT {ACTION_COLUMNS}, m.owner_id AS "ownerId"
+        f"""SELECT {ACTION_COLUMNS}, m.owner_id AS "ownerId",
+                (m.deletion_started_at IS NOT NULL) AS "meetingDeleting"
             FROM action_items a JOIN meetings m ON m.id = a.meeting_id
             WHERE a.id = %s FOR UPDATE OF a""",
         (_uuid(item_id),),
@@ -627,6 +774,8 @@ def _update_action(cur, event, item_id, profile):
     item = cur.fetchone()
     if not item or profile["id"] not in (item["assigneeId"], item["ownerId"]):
         raise ApiError(404, "Action item not found or you don't have access.")
+    if item["meetingDeleting"]:
+        raise ApiError(409, DELETING_MESSAGE)
     if profile["id"] != item["assigneeId"]:
         raise ApiError(403, "Only the assignee can update this item's progress.")
     data = _body(event, {"status", "progressNotes"})
@@ -649,27 +798,71 @@ def _update_action(cur, event, item_id, profile):
 
 
 def _delete_meeting(cur, meeting):
+    """Delete a meeting in resumable steps.
+
+    S3 deletions can't be rolled back, so the meeting is first marked as
+    deleting (read-only) and committed. Every stored file is then removed from
+    S3, and only after that succeeds are the database records removed. If
+    storage fails partway, every record is kept and calling DELETE again
+    resumes; S3 treats deleting an already-removed object as success.
+    """
     meeting_id = meeting["id"]
     # External resources need their own cleanup before their database links vanish.
     # Recordings and finished transcripts are removed below. A running job would
     # write its output after the meeting is gone, and schedules need their own cleanup.
     cur.execute(
-        """SELECT EXISTS(SELECT 1 FROM ai_results WHERE meeting_id = %s
-            AND external_job_id IS NOT NULL
-            AND processing_status IN ('queued', 'processing')) AS running,
-        EXISTS(SELECT 1 FROM reminders r JOIN action_items a ON a.id = r.action_item_id
-            WHERE a.meeting_id = %s AND r.scheduler_name IS NOT NULL) AS scheduled""",
-        (meeting_id, meeting_id),
+        f"""SELECT {UNFINISHED_ATTEMPT_COLUMNS} FROM ai_results
+            WHERE meeting_id = %s AND kind = 'transcript'
+                AND processing_status IN ('queued', 'processing') FOR UPDATE""",
+        (meeting_id,),
+    )
+    # A missed completion event must not block deletion forever.
+    for attempt in cur.fetchall():
+        if _check_transcription(cur, attempt) == "running":
+            raise ApiError(
+                409, "Wait for transcription to finish before deleting this meeting."
+            )
+    cur.execute(
+        """SELECT EXISTS(SELECT 1 FROM reminders r JOIN action_items a
+            ON a.id = r.action_item_id WHERE a.meeting_id = %s
+            AND r.scheduler_name IS NOT NULL) AS scheduled""",
+        (meeting_id,),
     )
     linked = cur.fetchone()
-    if linked["running"]:
-        raise ApiError(
-            409, "Wait for transcription to finish before deleting this meeting."
-        )
     if linked["scheduled"]:
         raise ApiError(
             409, "Remove scheduled reminders before deleting this meeting."
         )
+    cur.execute(
+        """UPDATE meetings SET deletion_started_at = COALESCE(deletion_started_at, now())
+            WHERE id = %s""",
+        (meeting_id,),
+    )
+    # Commit the mark (and release the meeting lock) before touching storage,
+    # so the meeting stays read-only even if this request fails from here on.
+    cur.connection.commit()
+    # Transcript output and recordings. Rows stay until every object is gone:
+    # transcripts reference their recordings, so rows can't go one at a time.
+    cur.execute(
+        """SELECT result_s3_bucket AS s3_bucket, result_s3_key AS s3_key
+            FROM ai_results WHERE meeting_id = %s AND result_s3_bucket IS NOT NULL
+        UNION ALL
+        SELECT s3_bucket, s3_key FROM uploaded_files WHERE meeting_id = %s
+        ORDER BY s3_bucket, s3_key""",
+        (meeting_id, meeting_id),
+    )
+    for stored in cur.fetchall():
+        try:
+            # Succeeds when the object is already gone, so retries are safe.
+            _s3().delete_object(Bucket=stored["s3_bucket"], Key=stored["s3_key"])
+        except Exception as error:  # noqa: BLE001 - Report a retryable failure.
+            logger.warning("Stored file cleanup failed (%s)", type(error).__name__)
+            raise ApiError(
+                503,
+                "Some recordings couldn't be removed yet. The meeting is marked as "
+                "deleting; try deleting it again.",
+            ) from None
+    _meeting(cur, meeting_id, meeting["ownerId"], owner_only=True, lock=True)
     cur.execute(
         "DELETE FROM reminders WHERE action_item_id IN (SELECT id FROM action_items WHERE meeting_id = %s)",
         (meeting_id,),
@@ -680,25 +873,48 @@ def _delete_meeting(cur, meeting):
         "UPDATE ai_results SET input_result_id = NULL WHERE meeting_id = %s",
         (meeting_id,),
     )
-    cur.execute(
-        """DELETE FROM ai_results WHERE meeting_id = %s
-            RETURNING result_s3_bucket AS s3_bucket, result_s3_key AS s3_key""",
-        (meeting_id,),
-    )
-    stored_files = [row for row in cur.fetchall() if row["s3_bucket"]]
-    cur.execute(
-        "DELETE FROM uploaded_files WHERE meeting_id = %s RETURNING s3_bucket, s3_key",
-        (meeting_id,),
-    )
-    stored_files += cur.fetchall()
+    cur.execute("DELETE FROM ai_results WHERE meeting_id = %s", (meeting_id,))
+    cur.execute("DELETE FROM uploaded_files WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM decisions WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meeting_participants WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
-    # Delete stored bytes last: a database failure above rolls back with the
-    # recordings intact, and an S3 failure here rolls the database back too.
-    for stored in stored_files:
-        _s3().delete_object(Bucket=stored["s3_bucket"], Key=stored["s3_key"])
     return response(200, {"message": "Meeting deleted."})
+
+def _decision_description(event):
+    data = _body(event, {"description"})
+    return _text(
+        data.get("description"),
+        "decision",
+        maximum=MAX_DECISION_CHARS,
+        required=True,
+    )
+
+
+def _record_decision(cur, event, meeting, user_id):
+    # Author and recorded time come from the verified identity and the database
+    # clock; the meeting comes from the URL. None of them is accepted in the body.
+    description = _decision_description(event)
+    cur.execute(
+        "INSERT INTO decisions (meeting_id, author_id, description) VALUES (%s, %s, %s)",
+        (meeting["id"], user_id, description),
+    )
+    details = _meeting_details(cur, meeting, user_id)
+    details["statusCode"] = 201
+    return details
+
+
+def _edit_decision(cur, event, meeting, decision_id, user_id):
+    decision_id = _uuid(decision_id)
+    description = _decision_description(event)
+    # Matching on the URL's meeting stops a decision being changed through
+    # another meeting's route. Author and recorded time are never rewritten.
+    cur.execute(
+        "UPDATE decisions SET description = %s WHERE id = %s AND meeting_id = %s RETURNING id",
+        (description, decision_id, meeting["id"]),
+    )
+    if not cur.fetchone():
+        raise ApiError(404, "Decision not found.")
+    return _meeting_details(cur, meeting, user_id)
 
 
 def _dispatch(cur, event, method, path, profile):
@@ -727,7 +943,8 @@ def _dispatch(cur, event, method, path, profile):
         if method == "GET":
             cur.execute(
                 """SELECT m.id, m.title, m.starts_at AS "startsAt", m.ends_at AS "endsAt",
-                    m.owner_id AS "ownerId", m.status, (m.owner_id = %s) AS "canManage"
+                    m.owner_id AS "ownerId", m.status, (m.owner_id = %s) AS "canManage",
+                    (m.deletion_started_at IS NOT NULL) AS deleting
                     FROM meetings m WHERE m.owner_id = %s OR EXISTS (
                         SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.user_id = %s)
                     ORDER BY m.starts_at DESC, m.id""",
@@ -748,19 +965,40 @@ def _dispatch(cur, event, method, path, profile):
         r"/meetings/([^/]+)/recordings(?:/([^/]+)(/transcripts)?)?", path
     ):
         # Like notes, recordings and transcripts are managed only by the owner.
+        # The lock orders these after (and so rejects them during) deletion.
         if match[2] is None and method == "POST":
-            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
             return _start_recording_upload(cur, event, meeting, user_id)
         if match[2] is not None and match[3] is None and method == "PATCH":
-            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
             return _finish_recording_upload(cur, meeting, match[2], user_id)
         if match[3] is not None and method == "POST":
-            meeting = _meeting(cur, match[1], user_id, owner_only=True)
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
             return _retry_transcription(cur, meeting, match[2], user_id)
+    elif match := re.fullmatch(r"/meetings/([^/]+)/decisions(?:/([^/]+))?", path):
+        # Like notes and recordings, decisions are recorded only by the owner.
+        # The lock orders these after (and so rejects them during) deletion.
+        if (match[2] is None and method == "POST") or (
+            match[2] is not None and method == "PATCH"
+        ):
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
+            if match[2] is None:
+                return _record_decision(cur, event, meeting, user_id)
+            return _edit_decision(cur, event, meeting, match[2], user_id)
     elif (
         match := re.fullmatch(r"/meetings/([^/]+)/transcripts/([^/]+)", path)
     ) and method == "PATCH":
-        meeting = _meeting(cur, match[1], user_id, owner_only=True)
+        meeting = _meeting(
+            cur, match[1], user_id, owner_only=True, lock=True, editing=True
+        )
         return _review_transcript(cur, event, meeting, match[2], user_id)
     elif match := re.fullmatch(
         r"/meetings/([^/]+)(?:/participants(?:/([^/]+))?)?", path
@@ -773,6 +1011,7 @@ def _dispatch(cur, event, method, path, profile):
                 user_id,
                 owner_only=method != "GET",
                 lock=method != "GET",
+                editing=method == "PATCH",
             )
             if method == "DELETE":
                 return _delete_meeting(cur, meeting)
@@ -784,7 +1023,9 @@ def _dispatch(cur, event, method, path, profile):
         if (len(parts) == 4 and method == "POST") or (
             len(parts) == 5 and method == "DELETE"
         ):
-            meeting = _meeting(cur, match[1], user_id, owner_only=True, lock=True)
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
             return _participants(cur, event, method, meeting, match[2])
     raise ApiError(404, "Endpoint not found.")
 

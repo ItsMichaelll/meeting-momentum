@@ -113,6 +113,7 @@ resource "aws_lambda_function" "transcription_events" {
       DB_PORT       = tostring(var.db_port)
       DB_NAME       = var.db_name
       DB_SECRET_ARN = var.db_secret_arn
+      MEDIA_BUCKET  = var.media_bucket_name
     }
   }
 

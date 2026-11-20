@@ -5,6 +5,7 @@ PGPASSWORD/PGDATABASE settings. The fixture schema is removed after the suite.
 """
 
 import base64
+from datetime import datetime
 import importlib.util
 import io
 import json
@@ -14,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
+
 
 BACKEND = Path(__file__).resolve().parents[1]
 RUN_DATABASE = os.environ.get("MM_RUN_DATABASE_TESTS") == "true"
@@ -202,9 +204,90 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.delete_object.side_effect = RuntimeError("storage unavailable")
         with patch.object(self.handler, "_s3", return_value=storage):
-            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 500)
+            status, body = self.call("DELETE", f"/meetings/{MEETING}")
+        self.assertEqual(status, 503)
+        self.assertIn("try deleting it again", body["message"])
         self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 1)
         self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+        self.assertTrue(self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["deleting"])
+
+    def test_partial_storage_failure_resumes_without_losing_remaining_files(self):
+        first, second = (
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        )
+        with self.db, self.db.cursor() as cur:
+            for file_id in (first, second):
+                cur.execute(
+                    "INSERT INTO uploaded_files(id,meeting_id,uploaded_by,kind,original_name,content_type,s3_bucket,s3_key,upload_status) VALUES(%s,%s,%s,'recording','call.mp4','video/mp4','test-bucket',%s,'uploaded')",
+                    (file_id, MEETING, OWNER, file_id + ".mp4"),
+                )
+            # A finished transcript of the first recording, with S3 output.
+            cur.execute(
+                "INSERT INTO ai_results(meeting_id,requested_by,kind,service,input_file_id,external_job_id,processing_status,result_text,result_s3_bucket,result_s3_key) VALUES(%s,%s,'transcript','transcribe',%s,'mm-done','succeeded','Words.','out-bucket','out.json') RETURNING id",
+                (MEETING, OWNER, first),
+            )
+            transcript_id = cur.fetchone()[0]
+        storage = MagicMock()
+        # Objects are removed in (bucket, key) order: the transcript output,
+        # then the first recording; storage then fails on the second.
+        storage.delete_object.side_effect = [
+            None,
+            None,
+            RuntimeError("storage unavailable"),
+        ]
+        with (
+            patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 503)
+            # No record is dropped before cleanup succeeds, so the remaining
+            # file can never be orphaned; the meeting stays marked instead.
+            self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 2)
+            self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 1)
+            _, details = self.call("GET", f"/meetings/{MEETING}", "member")
+            self.assertTrue(details["meeting"]["deleting"])
+            _, listed = self.call("GET", "/meetings")
+            self.assertTrue(
+                next(m for m in listed["meetings"] if m["id"] == MEETING)["deleting"]
+            )
+            # The meeting is read-only while deletion is unfinished.
+            for method, path, subject, body in [
+                ("PATCH", f"/meetings/{MEETING}", "owner", {"title": "Renamed"}),
+                ("POST", f"/meetings/{MEETING}/participants", "owner", {"userId": OUTSIDER}),
+                ("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}", "owner", None),
+                ("PATCH", f"/meetings/{MEETING}/recordings/{second}", "owner", None),
+                ("POST", f"/meetings/{MEETING}/recordings/{second}/transcripts", "owner", None),
+                (
+                    "PATCH",
+                    f"/meetings/{MEETING}/transcripts/{transcript_id}",
+                    "owner",
+                    {"text": "Edited.", "approved": True},
+                ),
+                ("PATCH", f"/action-items/{ITEM}", "member", {"status": "completed"}),
+            ]:
+                with self.subTest(method=method, path=path):
+                    self.assertEqual(self.call(method, path, subject, body)[0], 409)
+            self.assertEqual(self.start_upload()[0], 409)
+            storage.generate_presigned_post.assert_not_called()
+            self.assertEqual(
+                self.scalar("SELECT title FROM meetings WHERE id = %s", (MEETING,)),
+                "Our meeting",
+            )
+            # Retrying repeats cleanup (already-removed objects succeed) and
+            # only then removes the records.
+            storage.delete_object.side_effect = None
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        keys = [first + ".mp4", second + ".mp4"]
+        self.assertEqual(
+            [c.kwargs["Key"] for c in storage.delete_object.call_args_list],
+            ["out.json", *keys, "out.json", *keys],
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 1)
+        self.assertEqual(self.call("GET", f"/meetings/{MEETING}")[0], 404)
 
     def start_upload(self, subject="owner", **overrides):
         body = {"fileName": "Weekly sync.mp4", "contentType": "video/mp4"}
@@ -480,6 +563,204 @@ class ApiPermissionTests(unittest.TestCase):
             {"updated": False},
         )
 
+    def job_status(self, status, reason=None):
+        transcriber = MagicMock()
+        job = {"TranscriptionJobStatus": status}
+        if reason:
+            job["FailureReason"] = reason
+        transcriber.get_transcription_job.return_value = {"TranscriptionJob": job}
+        return transcriber
+
+    def age_attempts(self):
+        # Move attempts past the grace period for in-flight start requests.
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE ai_results SET created_at = now() - interval '5 minutes'"
+            )
+
+    def retry(self, recording_id, transcriber, storage=None):
+        path = f"/meetings/{MEETING}/recordings/{recording_id}/transcripts"
+        with (
+            patch.dict(os.environ, self.AWS_ENV),
+            patch.object(self.handler, "_s3", return_value=storage or MagicMock()),
+            patch.object(self.handler, "_transcribe", return_value=transcriber),
+        ):
+            return self.call("POST", path)
+
+    def test_lost_start_response_after_aws_accepts_never_starts_second_job(self):
+        from botocore.exceptions import ReadTimeoutError
+
+        # AWS accepts the job, but the response times out on the way back.
+        transcriber = self.job_status("IN_PROGRESS")
+        transcriber.start_transcription_job.side_effect = ReadTimeoutError(
+            endpoint_url="https://transcribe.example"
+        )
+        recording_id, meeting = self.upload(transcriber)
+        attempt = meeting["recordings"][0]["transcript"]
+        self.assertEqual(attempt["status"], "queued")
+        # The job name and output location were saved before the call.
+        job_name = transcriber.start_transcription_job.call_args.kwargs[
+            "TranscriptionJobName"
+        ]
+        self.assertEqual(
+            self.scalar(
+                "SELECT external_job_id || ' ' || result_s3_key FROM ai_results"
+            ),
+            f"{job_name} meetings/{MEETING}/transcripts/{attempt['id']}.json",
+        )
+        # While the start may still be in flight, a retry neither checks nor starts.
+        self.assertEqual(self.retry(recording_id, transcriber)[0], 409)
+        transcriber.get_transcription_job.assert_not_called()
+        # Later, the same job name shows AWS accepted it: still no second job.
+        self.age_attempts()
+        status, body = self.retry(recording_id, transcriber)
+        self.assertEqual(status, 409)
+        self.assertIn("still in progress", body["message"])
+        transcriber.get_transcription_job.assert_called_once_with(
+            TranscriptionJobName=job_name
+        )
+        transcriber.start_transcription_job.assert_called_once()
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 1)
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results"), "processing"
+        )
+        # The completion event still saves the result.
+        storage = MagicMock()
+        storage.get_object.return_value = {
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": "Hi."}]}}).encode()
+            )
+        }
+        self.assertEqual(
+            self.run_event(self.finish_event(job_name), storage), {"updated": True}
+        )
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results"), "succeeded"
+        )
+
+    def test_completion_event_settles_attempt_whose_start_response_was_lost(self):
+        from botocore.exceptions import ConnectTimeoutError
+
+        transcriber = MagicMock()
+        transcriber.start_transcription_job.side_effect = ConnectTimeoutError(
+            endpoint_url="https://transcribe.example"
+        )
+        _, meeting = self.upload(transcriber)
+        attempt_id = meeting["recordings"][0]["transcript"]["id"]
+        failed = self.job_status("FAILED", "Unsupported media.")
+        self.assertEqual(
+            self.run_event(self.finish_event("mm-" + attempt_id, "FAILED"), transcriber=failed),
+            {"updated": True},
+        )
+        self.assertEqual(
+            self.scalar("SELECT error_message FROM ai_results"),
+            "Transcription failed: Unsupported media.",
+        )
+
+    def test_start_aws_never_received_can_be_retried(self):
+        from botocore.exceptions import ClientError, ReadTimeoutError
+
+        transcriber = MagicMock()
+        transcriber.start_transcription_job.side_effect = [
+            ReadTimeoutError(endpoint_url="https://transcribe.example"),
+            None,
+        ]
+        transcriber.get_transcription_job.side_effect = ClientError(
+            {"Error": {"Code": "NotFoundException"}}, "GetTranscriptionJob"
+        )
+        recording_id, meeting = self.upload(transcriber)
+        lost_id = meeting["recordings"][0]["transcript"]["id"]
+        self.age_attempts()
+        status, data = self.retry(recording_id, transcriber)
+        self.assertEqual(status, 200)
+        retried = data["meeting"]["recordings"][0]["transcript"]
+        self.assertNotEqual(retried["id"], lost_id)
+        self.assertEqual(retried["status"], "processing")
+        self.assertEqual(transcriber.start_transcription_job.call_count, 2)
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results WHERE id = %s", (lost_id,)),
+            "failed",
+        )
+
+    def test_retried_start_finding_existing_job_counts_as_started(self):
+        from botocore.exceptions import ClientError
+
+        transcriber = MagicMock()
+        transcriber.start_transcription_job.side_effect = ClientError(
+            {"Error": {"Code": "ConflictException"}}, "StartTranscriptionJob"
+        )
+        _, meeting = self.upload(transcriber)
+        self.assertEqual(meeting["recordings"][0]["transcript"]["status"], "processing")
+
+    def test_missed_completion_event_is_recovered_without_new_job(self):
+        transcriber = MagicMock()
+        recording_id, meeting = self.upload(transcriber)
+        attempt_id = meeting["recordings"][0]["transcript"]["id"]
+        # No completion event arrives; AWS finished the job meanwhile.
+        finished = self.job_status("COMPLETED")
+        storage = MagicMock()
+        storage.get_object.return_value = {
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+            )
+        }
+        status, data = self.retry(recording_id, finished, storage)
+        self.assertEqual(status, 200)
+        recovered = data["meeting"]["recordings"][0]["transcript"]
+        self.assertEqual(recovered["id"], attempt_id)
+        self.assertEqual(recovered["status"], "succeeded")
+        self.assertEqual(recovered["text"], "Done.")
+        storage.get_object.assert_called_once_with(
+            Bucket="transcript-bucket",
+            Key=f"meetings/{MEETING}/transcripts/{attempt_id}.json",
+        )
+        finished.start_transcription_job.assert_not_called()
+        self.assertEqual(self.retry(recording_id, finished)[0], 409)
+        # A job that failed while its event was missed is marked failed, also
+        # without starting another; the owner can then retry deliberately.
+        second_id, second = self.upload(MagicMock())
+        failed = self.job_status("FAILED", "Unsupported media.")
+        status, data = self.retry(second_id, failed)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            data["meeting"]["recordings"][1]["transcript"]["errorMessage"],
+            "Transcription failed: Unsupported media.",
+        )
+        failed.start_transcription_job.assert_not_called()
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 2)
+
+    def test_missed_completion_event_does_not_block_deletion(self):
+        self.upload(MagicMock())
+        storage = MagicMock()
+        storage.get_object.return_value = {
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+            )
+        }
+        with (
+            patch.object(self.handler, "_s3", return_value=storage),
+            patch.object(
+                self.handler, "_transcribe", return_value=self.job_status("COMPLETED")
+            ),
+        ):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        self.assertEqual(self.scalar("SELECT count(*) FROM ai_results"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 1)
+
+    def test_status_check_failure_never_starts_a_job(self):
+        from botocore.exceptions import EndpointConnectionError
+
+        recording_id, _ = self.upload(MagicMock())
+        unreachable = MagicMock()
+        unreachable.get_transcription_job.side_effect = EndpointConnectionError(
+            endpoint_url="https://transcribe.example"
+        )
+        self.assertEqual(self.retry(recording_id, unreachable)[0], 503)
+        unreachable.start_transcription_job.assert_not_called()
+        self.assertEqual(
+            self.scalar("SELECT processing_status FROM ai_results"), "processing"
+        )
+
     def test_owner_edits_and_approves_while_original_is_kept(self):
         _, transcript_id = self.add_transcript()
         path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
@@ -527,7 +808,10 @@ class ApiPermissionTests(unittest.TestCase):
     def test_deletion_waits_for_transcription_then_removes_output(self):
         _, transcript_id = self.add_transcript(status="processing")
         recording_key = self.scalar("SELECT s3_key FROM uploaded_files")
-        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
+        with patch.object(
+            self.handler, "_transcribe", return_value=self.job_status("IN_PROGRESS")
+        ):
+            self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
         with self.db, self.db.cursor() as cur:
             cur.execute(
                 "UPDATE ai_results SET processing_status='succeeded', result_text='Done.' WHERE id=%s",
@@ -660,6 +944,8 @@ class ApiPermissionTests(unittest.TestCase):
             ("PATCH", f"/meetings/{MEETING}/recordings/{ITEM}"),
             ("POST", f"/meetings/{MEETING}/recordings/{ITEM}/transcripts"),
             ("PATCH", f"/meetings/{MEETING}/transcripts/{ITEM}"),
+            ("POST", f"/meetings/{MEETING}/decisions"),
+            ("PATCH", f"/meetings/{MEETING}/decisions/{ITEM}"),
             ("GET", "/action-items"),
             ("PATCH", "/action-items/" + ITEM),
         ]:
@@ -881,6 +1167,204 @@ class ApiPermissionTests(unittest.TestCase):
             self.scalar("SELECT status FROM action_items WHERE id=%s", (ITEM,)), "open"
         )
 
+    def decision_path(self, decision_id=None, meeting=MEETING):
+        path = f"/meetings/{meeting}/decisions"
+        return f"{path}/{decision_id}" if decision_id else path
+
+    def add_decision(self, description="Ship on Friday", subject="owner"):
+        return self.call(
+            "POST", self.decision_path(), subject, {"description": description}
+        )
+
+    def recorded(self, description="Ship on Friday", subject="owner"):
+        """Record a decision, failing with the response body if it was refused."""
+        status, data = self.add_decision(description, subject)
+        self.assertEqual(status, 201, data)
+        return data["meeting"]["decisions"][-1]
+
+    def test_owner_records_decision_with_author_time_and_meeting(self):
+        status, data = self.add_decision("  Ship on Friday  ")
+        self.assertEqual(status, 201, data)
+        self.assertEqual(len(data["meeting"]["decisions"]), 1)
+        decision = data["meeting"]["decisions"][0]
+        self.assertEqual(decision["description"], "Ship on Friday")
+        self.assertEqual(decision["authorId"], OWNER)
+        self.assertEqual(decision["authorName"], "Owner")
+        self.assertIsNotNone(datetime.fromisoformat(decision["createdAt"]).tzinfo)
+        self.assertEqual(
+            self.scalar(
+                "SELECT meeting_id::text FROM decisions WHERE id = %s",
+                (decision["id"],),
+            ),
+            MEETING,
+        )
+
+    def test_owner_edits_decision_without_changing_author_or_recorded_time(self):
+        before = self.recorded("Original")
+        status, data = self.call(
+            "PATCH",
+            self.decision_path(before["id"]),
+            "owner",
+            {"description": " Revised "},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["meeting"]["decisions"]), 1)
+        after = data["meeting"]["decisions"][0]
+        self.assertEqual(after["description"], "Revised")
+        for field in ("id", "authorId", "authorName", "createdAt"):
+            self.assertEqual(after[field], before[field])
+        # The database trigger moves updatedAt forward, so edits are visible.
+        self.assertEqual(before["updatedAt"], before["createdAt"])
+        self.assertGreater(
+            datetime.fromisoformat(after["updatedAt"]),
+            datetime.fromisoformat(after["createdAt"]),
+        )
+
+    def test_decisions_persist_for_later_requests_and_participants(self):
+        self.recorded("First")
+        self.recorded("Second")
+        # Every call is a new request, as after a refresh or signing in again.
+        for subject in ("owner", "member"):
+            _, data = self.call("GET", f"/meetings/{MEETING}", subject)
+            self.assertEqual(
+                [d["description"] for d in data["meeting"]["decisions"]],
+                ["First", "Second"],
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 2)
+
+    def test_decisions_belong_to_their_own_meeting(self):
+        self.recorded("Ours")
+        status, theirs = self.call(
+            "POST",
+            self.decision_path(meeting=OTHER_MEETING),
+            "other-owner",
+            {"description": "Theirs"},
+        )
+        self.assertEqual(status, 201, theirs)
+        theirs_id = theirs["meeting"]["decisions"][0]["id"]
+        _, ours = self.call("GET", f"/meetings/{MEETING}")
+        self.assertEqual(
+            [d["description"] for d in ours["meeting"]["decisions"]], ["Ours"]
+        )
+        # A decision cannot be changed through a different meeting's URL.
+        for meeting in (MEETING, OTHER_MEETING):
+            with self.subTest(meeting=meeting):
+                status, _ = self.call(
+                    "PATCH",
+                    self.decision_path(theirs_id, meeting),
+                    "owner",
+                    {"description": "Hijacked"},
+                )
+                self.assertEqual(status, 404)
+        self.assertEqual(
+            self.scalar("SELECT description FROM decisions WHERE id = %s", (theirs_id,)),
+            "Theirs",
+        )
+        self.assertEqual(
+            self.call("PATCH", self.decision_path(str(uuid4())), "owner",
+                      {"description": "Nothing here"})[0],
+            404,
+        )
+        self.assertEqual(
+            self.call("PATCH", self.decision_path("not-a-uuid"), "owner",
+                      {"description": "Bad id"})[0],
+            400,
+        )
+
+    def test_empty_or_invalid_decisions_are_rejected(self):
+        decision_id = self.recorded("Keep me")["id"]
+        for body in [
+            {},
+            {"description": ""},
+            {"description": "   \n\t"},
+            {"description": None},
+            {"description": 42},
+            {"description": ["text"]},
+            {"description": "x" * 2001},
+            {"description": "bad\x00text"},
+            {"description": "Fine", "authorId": MEMBER},
+            {"description": "Fine", "createdAt": "2020-01-01T00:00:00Z"},
+            {"description": "Fine", "meetingId": OTHER_MEETING},
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(
+                    self.call("POST", self.decision_path(), "owner", body)[0], 400
+                )
+                self.assertEqual(
+                    self.call(
+                        "PATCH", self.decision_path(decision_id), "owner", body
+                    )[0],
+                    400,
+                )
+        for raw in ["{", "null", "[]"]:
+            request = event("POST", self.decision_path())
+            request["body"] = raw
+            self.assertEqual(
+                self.handler.lambda_handler(request, None)["statusCode"], 400
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
+        self.assertEqual(self.scalar("SELECT description FROM decisions"), "Keep me")
+        # The limit itself is allowed.
+        self.assertEqual(self.add_decision("x" * 2000)[0], 201)
+
+    def test_only_meeting_owner_can_record_or_edit_decisions(self):
+        decision_id = self.recorded("Original")["id"]
+        for subject, expected in (
+            ("member", 403),
+            ("outsider", 404),
+            ("other-owner", 404),
+        ):
+            with self.subTest(subject=subject):
+                self.assertEqual(self.add_decision("Intruder", subject)[0], expected)
+                self.assertEqual(
+                    self.call(
+                        "PATCH",
+                        self.decision_path(decision_id),
+                        subject,
+                        {"description": "Changed"},
+                    )[0],
+                    expected,
+                )
+        # Permission is checked before the body, so an unauthorized empty
+        # request is a 403, not a validation error.
+        self.assertEqual(self.add_decision("", "member")[0], 403)
+        for method, path in (
+            ("POST", self.decision_path()),
+            ("PATCH", self.decision_path(decision_id)),
+        ):
+            request = event(method, path, body={"description": "Forged"})
+            request["requestContext"] = {}
+            request["headers"] = {"X-Auth-Token": "forged-token"}
+            self.assertEqual(
+                self.handler.lambda_handler(request, None)["statusCode"], 401
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
+        self.assertEqual(self.scalar("SELECT description FROM decisions"), "Original")
+        # Participants can still read them.
+        _, seen = self.call("GET", f"/meetings/{MEETING}", "member")
+        self.assertFalse(seen["meeting"]["canManage"])
+        self.assertEqual(len(seen["meeting"]["decisions"]), 1)
+
+    def test_decisions_cannot_change_while_meeting_is_being_deleted(self):
+        decision_id = self.recorded("Original")["id"]
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE meetings SET deletion_started_at = now() WHERE id = %s",
+                (MEETING,),
+            )
+        self.assertEqual(self.add_decision("More")[0], 409)
+        self.assertEqual(
+            self.call(
+                "PATCH",
+                self.decision_path(decision_id),
+                "owner",
+                {"description": "Changed"},
+            )[0],
+            409,
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
+        self.assertEqual(self.scalar("SELECT description FROM decisions"), "Original")
+
     def test_directory_only_exposes_display_names_and_ids(self):
         status, data = self.call("GET", "/users")
         self.assertEqual(status, 200)
@@ -1062,6 +1546,20 @@ class ApiPermissionTests(unittest.TestCase):
                         self.call("PATCH", "/meetings/" + MEETING, subject, body)[0],
                         expected,
                     )
+
+    def test_meeting_details_include_existing_decisions_and_assignment_names(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO decisions(meeting_id,author_id,description) VALUES(%s,%s,%s)",
+                (MEETING, OWNER, "Recorded decision"),
+            )
+        status, data = self.call("GET", "/meetings/" + MEETING, "member")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            data["meeting"]["decisions"][0]["description"], "Recorded decision"
+        )
+        self.assertEqual(data["meeting"]["decisions"][0]["authorName"], "Owner")
+        self.assertEqual(data["meeting"]["actionItems"][0]["assigneeName"], "Member")
 
     def test_meeting_details_include_existing_decisions_and_assignment_names(self):
         with self.db, self.db.cursor() as cur:

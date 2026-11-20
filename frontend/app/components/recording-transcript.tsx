@@ -84,10 +84,31 @@ export function RecordingTranscript({
 
   if (transcript.status !== "succeeded") {
     return (
-      <p className="transcript transcript-status" role="status">
-        Transcribing… This usually takes a few minutes and updates
-        automatically.
-      </p>
+      <div className="transcript">
+        <p className="transcript-status" role="status">
+          Transcribing… This usually takes a few minutes and updates
+          automatically.
+        </p>
+        {/* Asks AWS directly in case the completion update was missed; it
+            never starts a second transcription of a running job. */}
+        {canManage && (
+          <div className="transcript-actions">
+            {error && (
+              <span className="notes-status" role="status">
+                {error}
+              </span>
+            )}
+            <button
+              type="button"
+              className="button button-quiet"
+              disabled={starting}
+              onClick={() => void start()}
+            >
+              {starting ? "Checking…" : "Check status"}
+            </button>
+          </div>
+        )}
+      </div>
     );
   }
 
