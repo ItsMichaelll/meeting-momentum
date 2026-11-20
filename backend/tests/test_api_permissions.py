@@ -209,7 +209,9 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertIn("try deleting it again", body["message"])
         self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 1)
         self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
-        self.assertTrue(self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["deleting"])
+        self.assertTrue(
+            self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["deleting"]
+        )
 
     def test_partial_storage_failure_resumes_without_losing_remaining_files(self):
         first, second = (
@@ -254,10 +256,20 @@ class ApiPermissionTests(unittest.TestCase):
             # The meeting is read-only while deletion is unfinished.
             for method, path, subject, body in [
                 ("PATCH", f"/meetings/{MEETING}", "owner", {"title": "Renamed"}),
-                ("POST", f"/meetings/{MEETING}/participants", "owner", {"userId": OUTSIDER}),
+                (
+                    "POST",
+                    f"/meetings/{MEETING}/participants",
+                    "owner",
+                    {"userId": OUTSIDER},
+                ),
                 ("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}", "owner", None),
                 ("PATCH", f"/meetings/{MEETING}/recordings/{second}", "owner", None),
-                ("POST", f"/meetings/{MEETING}/recordings/{second}/transcripts", "owner", None),
+                (
+                    "POST",
+                    f"/meetings/{MEETING}/recordings/{second}/transcripts",
+                    "owner",
+                    None,
+                ),
                 (
                     "PATCH",
                     f"/meetings/{MEETING}/transcripts/{transcript_id}",
@@ -427,7 +439,13 @@ class ApiPermissionTests(unittest.TestCase):
             file_id = cur.fetchone()[0]
             cur.execute(
                 "INSERT INTO ai_results(meeting_id,requested_by,kind,service,input_file_id,external_job_id,processing_status,result_text,result_s3_bucket,result_s3_key) VALUES(%s,%s,'transcript','transcribe',%s,'mm-test',%s,%s,'transcript-bucket','out.json') RETURNING id",
-                (MEETING, OWNER, file_id, status, text if status == "succeeded" else None),
+                (
+                    MEETING,
+                    OWNER,
+                    file_id,
+                    status,
+                    text if status == "succeeded" else None,
+                ),
             )
             return str(file_id), str(cur.fetchone()[0])
 
@@ -443,11 +461,236 @@ class ApiPermissionTests(unittest.TestCase):
         with (
             patch.object(self.events.Handler, "_get_conn", return_value=self.db),
             patch.object(self.events.Handler, "_s3", return_value=storage),
-            patch.object(
-                self.events.Handler, "_transcribe", return_value=transcriber
-            ),
+            patch.object(self.events.Handler, "_transcribe", return_value=transcriber),
         ):
             return self.events.lambda_handler(event, None)
+
+    def test_bedrock_review_flow_requires_confirmed_input_and_assignment(self):
+        from botocore.exceptions import ClientError
+
+        import BedrockJobs
+
+        _, transcript_id = self.add_transcript()
+        source_path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
+        summary_path = f"/meetings/{MEETING}/summaries"
+        source = {"transcriptId": transcript_id}
+        self.assertEqual(self.call("POST", summary_path, "member", source)[0], 403)
+        self.assertEqual(self.call("POST", summary_path, body=source)[0], 409)
+        approved_text = "Member agreed to prepare a budget by Friday."
+        self.assertEqual(
+            self.call(
+                "PATCH", source_path, body={"text": approved_text, "approved": True}
+            )[0],
+            200,
+        )
+
+        dispatch = MagicMock()
+        dispatch.invoke.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException"}}, "Invoke"
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "BEDROCK_MODEL_ID": "test-model",
+                    "BEDROCK_WORKER_NAME": "test-worker",
+                },
+            ),
+            patch.object(self.handler, "_summary_jobs", return_value=dispatch),
+        ):
+            status, data = self.call("POST", summary_path, body=source)
+            self.assertEqual(status, 202)
+            self.assertEqual(data["meeting"]["summaries"][0]["status"], "failed")
+            dispatch.invoke.reset_mock(side_effect=True)
+            status, data = self.call("POST", summary_path, body=source)
+            self.assertEqual(status, 202)
+            summary_id = data["meeting"]["summaries"][0]["id"]
+            self.assertEqual(data["meeting"]["summaries"][0]["status"], "queued")
+            self.assertEqual(self.call("POST", summary_path, body=source)[0], 200)
+        dispatch.invoke.assert_called_once()
+        job = json.loads(dispatch.invoke.call_args.kwargs["Payload"])
+        self.assertEqual(job, {"resultId": summary_id})
+
+        model = MagicMock()
+        model.converse.return_value = {
+            "stopReason": "end_turn",
+            "output": {
+                "message": {
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "summary": "The team discussed the budget.",
+                                    "actionItems": [
+                                        {
+                                            "description": "Prepare a budget",
+                                            "owner": "Member",
+                                            "due": "Friday",
+                                        }
+                                    ],
+                                }
+                            )
+                        }
+                    ]
+                }
+            },
+        }
+        with (
+            patch.object(BedrockJobs.Handler, "_get_conn", return_value=self.db),
+            patch.object(BedrockJobs, "_runtime", return_value=model),
+        ):
+            self.assertTrue(BedrockJobs.lambda_handler(job, None)["updated"])
+            self.assertFalse(BedrockJobs.lambda_handler(job, None)["updated"])
+        model.converse.assert_called_once()
+        self.assertEqual(
+            model.converse.call_args.kwargs["messages"][0]["content"][0]["text"],
+            approved_text,
+        )
+        _, data = self.call("GET", f"/meetings/{MEETING}")
+        summary = data["meeting"]["summaries"][0]
+        draft = summary["drafts"][0]
+        self.assertEqual(summary["reviewStatus"], "pending")
+        self.assertIsNone(draft["assigneeId"])
+        self.assertIsNone(draft["dueAt"])
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+        self.assertEqual(
+            self.call("GET", f"/meetings/{MEETING}", "member")[1]["meeting"][
+                "summaries"
+            ],
+            [],
+        )
+
+        draft_path = f"/meetings/{MEETING}/action-item-drafts/{draft['id']}"
+        edit = {
+            "reviewStatus": "pending",
+            "description": "Revise the demo plan",
+            "assigneeId": MEMBER,
+            "dueAt": "2026-12-05T17:00:00Z",
+        }
+        self.assertEqual(self.call("PATCH", draft_path, "member", edit)[0], 403)
+        code, edited = self.call("PATCH", draft_path, body=edit)
+        self.assertEqual(code, 200)
+        saved_draft = edited["meeting"]["summaries"][0]["drafts"][0]
+        self.assertEqual(saved_draft["description"], edit["description"])
+        self.assertEqual(saved_draft["assigneeId"], MEMBER)
+        self.assertIsNotNone(saved_draft["dueAt"])
+        self.assertEqual(
+            self.call("PATCH", draft_path, body={**edit, "assigneeId": OUTSIDER})[0],
+            400,
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+        assignment = {
+            "reviewStatus": "accepted",
+            "description": "Prepare the revised budget",
+            "assigneeId": MEMBER,
+            "dueAt": "2026-12-05T17:00:00Z",
+        }
+        self.assertEqual(self.call("PATCH", draft_path, body=assignment)[0], 409)
+        self.assertEqual(
+            self.call(
+                "PATCH",
+                f"{summary_path}/{summary_id}",
+                body={
+                    "text": "The team agreed on a budget follow-up.",
+                    "approved": True,
+                },
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.call("PATCH", draft_path, body={**assignment, "assigneeId": OUTSIDER})[
+                0
+            ],
+            400,
+        )
+        for status in ("rejected", "rejected", "pending", "pending"):
+            self.assertEqual(
+                self.call("PATCH", draft_path, body={"reviewStatus": status})[0], 200
+            )
+        self.assertEqual(
+            self.call("PATCH", draft_path, "member", {"reviewStatus": "pending"})[0],
+            403,
+        )
+        for change in (
+            {"text": "Stale", "approved": False},
+            {"text": "Stale", "approved": True, "originalText": "Old text"},
+        ):
+            self.assertEqual(
+                self.call("PATCH", f"{summary_path}/{summary_id}", body=change)[0], 409
+            )
+        self.assertEqual(self.call("PATCH", draft_path, "member", assignment)[0], 403)
+        self.assertEqual(self.call("PATCH", draft_path, body=assignment)[0], 200)
+        self.assertEqual(self.call("PATCH", draft_path, body=assignment)[0], 200)
+        self.assertEqual(
+            self.call("PATCH", draft_path, body={"reviewStatus": "pending"})[0], 409
+        )
+        _, data = self.call("GET", "/action-items", "member")
+        self.assertEqual(
+            [item["description"] for item in data["actionItems"]].count(
+                assignment["description"]
+            ),
+            1,
+        )
+        _, data = self.call("GET", f"/meetings/{MEETING}", "member")
+        reviewed = data["meeting"]["summaries"][0]
+        self.assertEqual(reviewed["text"], "The team agreed on a budget follow-up.")
+        self.assertEqual(reviewed["drafts"], [])
+        self.assertNotIn("originalText", reviewed)
+
+    def test_bedrock_invalid_output_does_not_create_partial_drafts(self):
+        import BedrockJobs
+
+        _, transcript_id = self.add_transcript()
+        result_id = str(uuid4())
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO ai_results(id,meeting_id,requested_by,kind,service,model_id,input_result_id,input_text)
+                    VALUES(%s,%s,%s,'summary','bedrock','test-model',%s,'Reviewed transcript')""",
+                (result_id, MEETING, OWNER, transcript_id),
+            )
+        model = MagicMock()
+        model.converse.return_value = {
+            "stopReason": "end_turn",
+            "output": {
+                "message": {
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "summary": "Budget",
+                                    "actionItems": [
+                                        {
+                                            "description": "Valid draft",
+                                            "owner": None,
+                                            "due": None,
+                                        },
+                                        {
+                                            "description": "Invalid draft",
+                                            "owner": {"id": MEMBER},
+                                            "due": None,
+                                        },
+                                    ],
+                                }
+                            )
+                        }
+                    ]
+                }
+            },
+        }
+        with (
+            patch.object(BedrockJobs.Handler, "_get_conn", return_value=self.db),
+            patch.object(BedrockJobs, "_runtime", return_value=model),
+        ):
+            self.assertFalse(
+                BedrockJobs.lambda_handler({"resultId": result_id}, None)["updated"]
+            )
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_item_drafts"), 0)
+        self.assertEqual(
+            self.scalar(
+                "SELECT processing_status FROM ai_results WHERE id = %s", (result_id,)
+            ),
+            "failed",
+        )
 
     def test_confirmed_upload_starts_one_transcription_job(self):
         transcriber = MagicMock()
@@ -506,8 +749,16 @@ class ApiPermissionTests(unittest.TestCase):
             "results": {
                 "transcripts": [{"transcript": "Hello team. Thanks."}],
                 "audio_segments": [
-                    {"start_time": "1.2", "speaker_label": "spk_0", "transcript": "Hello team."},
-                    {"start_time": "65.0", "speaker_label": "spk_1", "transcript": "Thanks."},
+                    {
+                        "start_time": "1.2",
+                        "speaker_label": "spk_0",
+                        "transcript": "Hello team.",
+                    },
+                    {
+                        "start_time": "65.0",
+                        "speaker_label": "spk_1",
+                        "transcript": "Thanks.",
+                    },
                 ],
             }
         }
@@ -540,7 +791,9 @@ class ApiPermissionTests(unittest.TestCase):
             "TranscriptionJob": {"FailureReason": "Unsupported media."}
         }
         event = self.finish_event("mm-" + transcript_id, "FAILED")
-        self.assertEqual(self.run_event(event, transcriber=transcriber), {"updated": True})
+        self.assertEqual(
+            self.run_event(event, transcriber=transcriber), {"updated": True}
+        )
         self.assertEqual(
             self.scalar("SELECT error_message FROM ai_results"),
             "Transcription failed: Unsupported media.",
@@ -548,12 +801,16 @@ class ApiPermissionTests(unittest.TestCase):
         _, second = self.upload(MagicMock())
         silent = MagicMock()
         silent.get_object.return_value = {
-            "Body": io.BytesIO(json.dumps({"results": {"transcripts": [{"transcript": ""}]}}).encode())
+            "Body": io.BytesIO(
+                json.dumps({"results": {"transcripts": [{"transcript": ""}]}}).encode()
+            )
         }
         second_id = second["recordings"][1]["transcript"]["id"]
         self.run_event(self.finish_event("mm-" + second_id), silent)
         self.assertEqual(
-            self.scalar("SELECT processing_status FROM ai_results WHERE id = %s", (second_id,)),
+            self.scalar(
+                "SELECT processing_status FROM ai_results WHERE id = %s", (second_id,)
+            ),
             "failed",
         )
         with self.assertRaises(LookupError):
@@ -628,7 +885,9 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.get_object.return_value = {
             "Body": io.BytesIO(
-                json.dumps({"results": {"transcripts": [{"transcript": "Hi."}]}}).encode()
+                json.dumps(
+                    {"results": {"transcripts": [{"transcript": "Hi."}]}}
+                ).encode()
             )
         }
         self.assertEqual(
@@ -649,7 +908,9 @@ class ApiPermissionTests(unittest.TestCase):
         attempt_id = meeting["recordings"][0]["transcript"]["id"]
         failed = self.job_status("FAILED", "Unsupported media.")
         self.assertEqual(
-            self.run_event(self.finish_event("mm-" + attempt_id, "FAILED"), transcriber=failed),
+            self.run_event(
+                self.finish_event("mm-" + attempt_id, "FAILED"), transcriber=failed
+            ),
             {"updated": True},
         )
         self.assertEqual(
@@ -678,7 +939,9 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(retried["status"], "processing")
         self.assertEqual(transcriber.start_transcription_job.call_count, 2)
         self.assertEqual(
-            self.scalar("SELECT processing_status FROM ai_results WHERE id = %s", (lost_id,)),
+            self.scalar(
+                "SELECT processing_status FROM ai_results WHERE id = %s", (lost_id,)
+            ),
             "failed",
         )
 
@@ -701,7 +964,9 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.get_object.return_value = {
             "Body": io.BytesIO(
-                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+                json.dumps(
+                    {"results": {"transcripts": [{"transcript": "Done."}]}}
+                ).encode()
             )
         }
         status, data = self.retry(recording_id, finished, storage)
@@ -734,7 +999,9 @@ class ApiPermissionTests(unittest.TestCase):
         storage = MagicMock()
         storage.get_object.return_value = {
             "Body": io.BytesIO(
-                json.dumps({"results": {"transcripts": [{"transcript": "Done."}]}}).encode()
+                json.dumps(
+                    {"results": {"transcripts": [{"transcript": "Done."}]}}
+                ).encode()
             )
         }
         with (
@@ -764,22 +1031,33 @@ class ApiPermissionTests(unittest.TestCase):
     def test_owner_edits_and_approves_while_original_is_kept(self):
         _, transcript_id = self.add_transcript()
         path = f"/meetings/{MEETING}/transcripts/{transcript_id}"
-        status, data = self.call("PATCH", path, body={"text": "Fixed words.", "approved": False})
+        status, data = self.call(
+            "PATCH", path, body={"text": "Fixed words.", "approved": False}
+        )
         self.assertEqual(status, 200)
         saved = data["meeting"]["recordings"][0]["transcript"]
-        self.assertEqual((saved["text"], saved["edited"], saved["reviewStatus"]), ("Fixed words.", True, "pending"))
-        _, data = self.call("PATCH", path, body={"text": "Fixed words.", "approved": True})
+        self.assertEqual(
+            (saved["text"], saved["edited"], saved["reviewStatus"]),
+            ("Fixed words.", True, "pending"),
+        )
+        _, data = self.call(
+            "PATCH", path, body={"text": "Fixed words.", "approved": True}
+        )
         approved = data["meeting"]["recordings"][0]["transcript"]
         self.assertEqual(approved["reviewStatus"], "approved")
         self.assertEqual(approved["reviewedByName"], "Owner")
         self.assertIsNotNone(approved["reviewedAt"])
         # Editing approved text clears the approval.
-        _, data = self.call("PATCH", path, body={"text": "Fixed again.", "approved": False})
+        _, data = self.call(
+            "PATCH", path, body={"text": "Fixed again.", "approved": False}
+        )
         edited = data["meeting"]["recordings"][0]["transcript"]
         self.assertEqual(edited["reviewStatus"], "pending")
         self.assertIsNone(edited["reviewedByName"])
         self.assertIsNone(edited["reviewedAt"])
-        self.assertEqual(self.scalar("SELECT result_text FROM ai_results"), "Raw words.")
+        self.assertEqual(
+            self.scalar("SELECT result_text FROM ai_results"), "Raw words."
+        )
 
     def test_transcript_review_permissions_and_validation(self):
         _, transcript_id = self.add_transcript()
@@ -788,7 +1066,12 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(self.call("PATCH", path, "member", good)[0], 403)
         self.assertEqual(self.call("PATCH", path, "outsider", good)[0], 404)
         self.assertEqual(
-            self.call("PATCH", f"/meetings/{OTHER_MEETING}/transcripts/{transcript_id}", "other-owner", good)[0],
+            self.call(
+                "PATCH",
+                f"/meetings/{OTHER_MEETING}/transcripts/{transcript_id}",
+                "other-owner",
+                good,
+            )[0],
             404,
         )
         for body in [
@@ -1180,9 +1463,7 @@ class ApiPermissionTests(unittest.TestCase):
             },
         )
         self.assertEqual(status, 201)
-        created = next(
-            i for i in data["meeting"]["actionItems"] if i["id"] != ITEM
-        )
+        created = next(i for i in data["meeting"]["actionItems"] if i["id"] != ITEM)
         self.assertEqual(created["description"], "Draft the budget")
         self.assertEqual(created["status"], "open")
         self.assertEqual(created["createdById"], OWNER)
@@ -1285,7 +1566,9 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(
             self.call("PATCH", path, "outsider", {"status": "completed"})[0], 409
         )
-        self.assertEqual(self.call("PATCH", path, body={"status": "in_progress"})[0], 409)
+        self.assertEqual(
+            self.call("PATCH", path, body={"status": "in_progress"})[0], 409
+        )
         _, restored = self.call("PATCH", path, body={"status": "open"})
         self.assertEqual(restored["actionItem"]["status"], "open")
         self.assertEqual(
@@ -1382,17 +1665,27 @@ class ApiPermissionTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 404)
         self.assertEqual(
-            self.scalar("SELECT description FROM decisions WHERE id = %s", (theirs_id,)),
+            self.scalar(
+                "SELECT description FROM decisions WHERE id = %s", (theirs_id,)
+            ),
             "Theirs",
         )
         self.assertEqual(
-            self.call("PATCH", self.decision_path(str(uuid4())), "owner",
-                      {"description": "Nothing here"})[0],
+            self.call(
+                "PATCH",
+                self.decision_path(str(uuid4())),
+                "owner",
+                {"description": "Nothing here"},
+            )[0],
             404,
         )
         self.assertEqual(
-            self.call("PATCH", self.decision_path("not-a-uuid"), "owner",
-                      {"description": "Bad id"})[0],
+            self.call(
+                "PATCH",
+                self.decision_path("not-a-uuid"),
+                "owner",
+                {"description": "Bad id"},
+            )[0],
             400,
         )
 
@@ -1416,9 +1709,9 @@ class ApiPermissionTests(unittest.TestCase):
                     self.call("POST", self.decision_path(), "owner", body)[0], 400
                 )
                 self.assertEqual(
-                    self.call(
-                        "PATCH", self.decision_path(decision_id), "owner", body
-                    )[0],
+                    self.call("PATCH", self.decision_path(decision_id), "owner", body)[
+                        0
+                    ],
                     400,
                 )
         for raw in ["{", "null", "[]"]:

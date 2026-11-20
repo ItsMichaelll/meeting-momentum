@@ -18,6 +18,7 @@ from psycopg2.extras import RealDictCursor
 _conn = None
 _s3_client = None
 _transcribe_client = None
+_summary_job_client = None
 logger = logging.getLogger(__name__)
 
 # Amazon Transcribe accepts media files up to 2 GB.
@@ -139,7 +140,7 @@ ACTION_COLUMNS = '''a.id, a.meeting_id AS "meetingId", a.assignee_id AS "assigne
     a.completed_at AS "completedAt", a.created_by AS "createdById",
     a.created_at AS "createdAt", a.updated_at AS "updatedAt"'''
 # Pass {"user": <profile id>} plus any parameters the appended filter uses.
-ACTION_DETAIL_SELECT = f'''SELECT {ACTION_COLUMNS}, m.title AS "meetingTitle",
+ACTION_DETAIL_SELECT = f"""SELECT {ACTION_COLUMNS}, m.title AS "meetingTitle",
         m.starts_at AS "meetingStartsAt", assignee.display_name AS "assigneeName",
         creator.display_name AS "createdByName",
         (a.created_by = %(user)s) AS "createdByMe",
@@ -149,7 +150,7 @@ ACTION_DETAIL_SELECT = f'''SELECT {ACTION_COLUMNS}, m.title AS "meetingTitle",
         (m.owner_id = %(user)s AND m.deletion_started_at IS NULL) AS "canManage"
     FROM action_items a JOIN meetings m ON m.id = a.meeting_id
     JOIN users assignee ON assignee.id = a.assignee_id
-    JOIN users creator ON creator.id = a.created_by'''
+    JOIN users creator ON creator.id = a.created_by"""
 MAX_ACTION_CHARS = 2000
 PROGRESS_STATUSES = ("open", "in_progress", "completed")
 RECORDING_COLUMNS = '''f.id, f.original_name AS "fileName", f.size_bytes AS "sizeBytes",
@@ -384,6 +385,9 @@ def _meeting_details(cur, meeting, user_id):
     for recording in recordings:
         recording["transcript"] = transcripts.get(str(recording["id"]))
     meeting["recordings"] = recordings
+    meeting["summaries"] = _meeting_summaries(
+        cur, meeting["id"], user_id == meeting["ownerId"]
+    )
     return response(200, {"meeting": meeting})
 
 
@@ -453,10 +457,13 @@ def _settle_transcription(cur, attempt, job_status, failure_reason=""):
     )
 
 
-UNFINISHED_ATTEMPT_COLUMNS = """id, processing_status, external_job_id,
+UNFINISHED_ATTEMPT_COLUMNS = (
+    """id, processing_status, external_job_id,
     result_s3_bucket, result_s3_key,
     (processing_status = 'queued'
-        AND created_at > now() - interval '%s') AS starting""" % TRANSCRIPTION_START_GRACE
+        AND created_at > now() - interval '%s') AS starting"""
+    % TRANSCRIPTION_START_GRACE
+)
 
 
 def _check_transcription(cur, attempt):
@@ -474,7 +481,9 @@ def _check_transcription(cur, attempt):
         )["TranscriptionJob"]
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") != "NotFoundException":
-            logger.warning("Transcription status check failed (%s)", type(error).__name__)
+            logger.warning(
+                "Transcription status check failed (%s)", type(error).__name__
+            )
             raise ApiError(
                 503, "We couldn't check this transcription's status. Please try again."
             ) from None
@@ -558,9 +567,7 @@ def _start_transcription(cur, meeting_id, recording, user_id):
     except BotoCoreError as error:
         # AWS may have accepted the job before the response was lost. Leave the
         # attempt queued; its completion event or a status check settles it.
-        logger.warning(
-            "Transcription start outcome unknown (%s)", type(error).__name__
-        )
+        logger.warning("Transcription start outcome unknown (%s)", type(error).__name__)
         return
     # The completion event may already have settled a very short job.
     cur.execute(
@@ -657,7 +664,10 @@ def _start_recording_upload(cur, event, meeting, user_id):
         bucket,
         key,
         Fields={"Content-Type": "video/mp4"},
-        Conditions=[{"Content-Type": "video/mp4"}, ["content-length-range", size, size]],
+        Conditions=[
+            {"Content-Type": "video/mp4"},
+            ["content-length-range", size, size],
+        ],
         ExpiresIn=UPLOAD_FORM_SECONDS,
     )
     return response(201, {"recordingId": file_id, "upload": upload})
@@ -678,7 +688,11 @@ def _finish_recording_upload(cur, meeting, file_id, user_id):
                 Bucket=recording["s3_bucket"], Key=recording["s3_key"]
             )
         except ClientError as error:
-            if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            if error.response.get("Error", {}).get("Code") in (
+                "404",
+                "NoSuchKey",
+                "NotFound",
+            ):
                 raise ApiError(
                     409, "The recording hasn't finished uploading. Please try again."
                 ) from None
@@ -883,9 +897,7 @@ def _update_action(cur, event, item_id, profile):
     assignee_id = item["assigneeId"]
     if "assigneeId" in data:
         assignee_id = _assignee(cur, item["meetingId"], data["assigneeId"])
-    due = (
-        _timestamp(data["dueAt"], "due date") if "dueAt" in data else item["dueAt"]
-    )
+    due = _timestamp(data["dueAt"], "due date") if "dueAt" in data else item["dueAt"]
     cur.execute(
         """UPDATE action_items SET status=%s, progress_notes=%s, description=%s,
             assignee_id=%s, due_at=%s,
@@ -930,9 +942,7 @@ def _delete_meeting(cur, meeting):
     )
     linked = cur.fetchone()
     if linked["scheduled"]:
-        raise ApiError(
-            409, "Remove scheduled reminders before deleting this meeting."
-        )
+        raise ApiError(409, "Remove scheduled reminders before deleting this meeting.")
     cur.execute(
         """UPDATE meetings SET deletion_started_at = COALESCE(deletion_started_at, now())
             WHERE id = %s""",
@@ -979,6 +989,252 @@ def _delete_meeting(cur, meeting):
     cur.execute("DELETE FROM meeting_participants WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
     return response(200, {"message": "Meeting deleted."})
+
+
+def _expire_summary_jobs(cur, meeting_id):
+    # Worker timeout is 120s and queued events expire after 60s. A five-minute
+    # lease also covers cold starts; an abandoned invocation can be retried.
+    cur.execute(
+        """UPDATE ai_results SET processing_status = 'failed', error_message = %s
+            WHERE meeting_id = %s AND kind = 'summary' AND service = 'bedrock'
+                AND processing_status IN ('queued', 'processing')
+                AND updated_at < now() - interval '5 minutes'""",
+        ("Summary generation timed out. Please try again.", meeting_id),
+    )
+
+
+def _meeting_summaries(cur, meeting_id, owner):
+    _expire_summary_jobs(cur, meeting_id)
+    cur.execute(
+        """SELECT r.id, r.processing_status AS status, r.error_message AS "errorMessage",
+            r.result_text AS "originalText", COALESCE(r.reviewed_text, r.result_text) AS text,
+            r.review_status AS "reviewStatus", r.input_result_id AS "sourceTranscriptId",
+            r.created_at AS "createdAt", r.reviewed_at AS "reviewedAt",
+            u.display_name AS "reviewedByName" FROM ai_results r
+            LEFT JOIN users u ON u.id = r.reviewed_by
+            WHERE r.meeting_id = %s AND r.kind = 'summary' AND r.service = 'bedrock'
+                AND (%s OR r.review_status = 'approved')
+            ORDER BY r.created_at DESC, r.id DESC""",
+        (meeting_id, owner),
+    )
+    summaries = [dict(row) for row in cur.fetchall()]
+    if not owner:
+        for summary in summaries:
+            summary.pop("originalText")
+            summary["drafts"] = []
+        return summaries
+    cur.execute(
+        """SELECT d.id, d.source_result_id AS "sourceResultId", d.description,
+            d.original_description AS "originalDescription",
+            d.suggested_owner_text AS "suggestedOwner", d.suggested_due_text AS "suggestedDue",
+            d.assignee_id AS "assigneeId", d.due_at AS "dueAt",
+            d.review_status AS "reviewStatus", a.id AS "actionItemId"
+            FROM action_item_drafts d LEFT JOIN action_items a ON a.source_draft_id = d.id
+            WHERE d.meeting_id = %s ORDER BY d.created_at, d.id""",
+        (meeting_id,),
+    )
+    drafts = [dict(row) for row in cur.fetchall()]
+    for summary in summaries:
+        summary["drafts"] = [d for d in drafts if d["sourceResultId"] == summary["id"]]
+    return summaries
+
+
+def _summary_jobs():
+    global _summary_job_client
+    if _summary_job_client is None:
+        _summary_job_client = boto3.client(
+            "lambda",
+            config=Config(
+                connect_timeout=2,
+                read_timeout=3,
+                retries={"total_max_attempts": 1, "mode": "adaptive"},
+            ),
+        )
+    return _summary_job_client
+
+
+def _generate_summary(cur, event, meeting, user_id):
+    data = _body(event, {"transcriptId"})
+    transcript_id = _uuid(data.get("transcriptId"))
+    cur.execute(
+        """SELECT reviewed_text FROM ai_results WHERE id = %s AND meeting_id = %s
+            AND kind = 'transcript' AND processing_status = 'succeeded'
+            AND review_status = 'approved' FOR UPDATE""",
+        (transcript_id, meeting["id"]),
+    )
+    source = cur.fetchone()
+    if not source:
+        raise ApiError(409, "Approve a transcript before generating a summary.")
+    text = source["reviewed_text"]
+    if not text or len(text) > 60_000:
+        raise ApiError(
+            400, "Choose an approved transcript with at most 60,000 characters."
+        )
+    _expire_summary_jobs(cur, meeting["id"])
+    # Repeated clicks reuse a running job or the existing result for this input.
+    cur.execute(
+        """SELECT id FROM ai_results WHERE meeting_id = %s AND kind = 'summary'
+            AND service = 'bedrock' AND (processing_status IN ('queued','processing')
+            OR (input_result_id = %s AND input_text = %s AND processing_status = 'succeeded'))
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (meeting["id"], transcript_id, text),
+    )
+    if cur.fetchone():
+        return _meeting_details(cur, meeting, user_id)
+    result_id = str(uuid4())
+    cur.execute(
+        """INSERT INTO ai_results(id,meeting_id,requested_by,kind,service,model_id,
+            input_result_id,input_text) VALUES(%s,%s,%s,'summary','bedrock',%s,%s,%s)""",
+        (
+            result_id,
+            meeting["id"],
+            user_id,
+            os.environ["BEDROCK_MODEL_ID"],
+            transcript_id,
+            text,
+        ),
+    )
+    # Persist before dispatch: a lost invocation response must not lose the job.
+    cur.connection.commit()
+    try:
+        _summary_jobs().invoke(
+            FunctionName=os.environ["BEDROCK_WORKER_NAME"],
+            InvocationType="Event",
+            Payload=json.dumps({"resultId": result_id}).encode(),
+        )
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        logger.warning("Summary dispatch failed (%s)", code)
+        if code in (
+            "AccessDeniedException",
+            "ResourceNotFoundException",
+            "TooManyRequestsException",
+        ):
+            cur.execute(
+                """UPDATE ai_results SET processing_status = 'failed', error_message = %s
+                    WHERE id = %s AND processing_status = 'queued'""",
+                ("Couldn't start the summary. Please try again.", result_id),
+            )
+    except BotoCoreError as error:
+        logger.warning("Summary dispatch outcome unknown (%s)", type(error).__name__)
+        # Invocation may have been accepted. Keep the same queued attempt;
+        # duplicates are claimed once, and its lease allows recovery if lost.
+    result = _meeting_details(cur, meeting, user_id)
+    result["statusCode"] = 202
+    return result
+
+
+def _review_summary(cur, event, meeting, result_id, user_id):
+    data = _body(event, {"text", "approved", "originalText"})
+    if type(data.get("approved")) is not bool:
+        raise ApiError(400, "Choose whether to approve the summary.")
+    text = _text(data.get("text"), "summary", maximum=12000, required=True)
+    cur.execute(
+        """SELECT id, processing_status, review_status, COALESCE(reviewed_text, result_text) AS current_text FROM ai_results WHERE id = %s AND meeting_id = %s
+            AND kind = 'summary' AND service = 'bedrock' FOR UPDATE""",
+        (_uuid(result_id), meeting["id"]),
+    )
+    result = cur.fetchone()
+    if not result:
+        raise ApiError(404, "Summary not found.")
+    if result["processing_status"] != "succeeded":
+        raise ApiError(409, "Wait for the summary to finish before reviewing it.")
+    approved = data["approved"]
+    if result["review_status"] == "approved" and not approved:
+        raise ApiError(
+            409, "This summary has already been shared. Refresh before editing."
+        )
+    if "originalText" in data and result["current_text"] != data["originalText"]:
+        raise ApiError(
+            409, "This summary was edited in another tab. Copy your edits and refresh."
+        )
+    cur.execute(
+        """UPDATE ai_results SET reviewed_text = %s,
+            review_status = CASE WHEN %s THEN 'approved' ELSE 'pending' END,
+            reviewed_by = CASE WHEN %s THEN %s::uuid END,
+            reviewed_at = CASE WHEN %s THEN now() END WHERE id = %s""",
+        (text, approved, approved, user_id, approved, result["id"]),
+    )
+    return _meeting_details(cur, meeting, user_id)
+
+
+def _review_action_draft(cur, event, meeting, draft_id, user_id):
+    data = _body(event, {"reviewStatus", "description", "assigneeId", "dueAt"})
+    status = data.get("reviewStatus")
+    if status not in ("accepted", "rejected", "pending"):
+        raise ApiError(
+            400, "Choose whether to add, dismiss, or restore this suggestion."
+        )
+    cur.execute(
+        """SELECT d.id, d.review_status, d.assignee_id, d.due_at, r.review_status AS summary_review
+            FROM action_item_drafts d JOIN ai_results r ON r.id = d.source_result_id
+            WHERE d.id = %s AND d.meeting_id = %s FOR UPDATE OF d, r""",
+        (_uuid(draft_id), meeting["id"]),
+    )
+    draft = cur.fetchone()
+    if not draft:
+        raise ApiError(404, "Action-item draft not found.")
+    if status == "pending" and "description" in data:
+        if draft["review_status"] != "pending":
+            raise ApiError(409, "This suggestion has already been reviewed.")
+        description = _text(
+            data["description"], "action item description", maximum=2000, required=True
+        )
+        assignee = draft["assignee_id"]
+        due = draft["due_at"]
+        if "assigneeId" in data:
+            assignee = (
+                _assignee(cur, meeting["id"], data["assigneeId"])
+                if data["assigneeId"]
+                else None
+            )
+        if "dueAt" in data:
+            due = _timestamp(data["dueAt"], "due date") if data["dueAt"] else None
+        cur.execute(
+            "UPDATE action_item_drafts SET description = %s, assignee_id = %s, due_at = %s WHERE id = %s",
+            (description, assignee, due, draft["id"]),
+        )
+        return _meeting_details(cur, meeting, user_id)
+    if draft["review_status"] == status:
+        return _meeting_details(cur, meeting, user_id)
+    if status == "pending" and draft["review_status"] == "rejected":
+        cur.execute(
+            """UPDATE action_item_drafts SET review_status = 'pending', reviewed_by = NULL,
+                reviewed_at = NULL WHERE id = %s""",
+            (draft["id"],),
+        )
+        return _meeting_details(cur, meeting, user_id)
+    if draft["review_status"] != "pending":
+        raise ApiError(409, "This draft has already been reviewed.")
+    if status == "accepted":
+        if draft["summary_review"] != "approved":
+            raise ApiError(409, "Approve the summary before adding its action items.")
+        description = _text(
+            data.get("description"),
+            "action item description",
+            maximum=2000,
+            required=True,
+        )
+        assignee_id = _assignee(cur, meeting["id"], data.get("assigneeId"))
+        due = _timestamp(data.get("dueAt"), "due date")
+        cur.execute(
+            """UPDATE action_item_drafts SET description = %s, assignee_id = %s, due_at = %s,
+                review_status = 'accepted', reviewed_by = %s, reviewed_at = now() WHERE id = %s""",
+            (description, assignee_id, due, user_id, draft["id"]),
+        )
+        cur.execute(
+            """INSERT INTO action_items(meeting_id,created_by,assignee_id,description,due_at,source_draft_id)
+                VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(source_draft_id) DO NOTHING""",
+            (meeting["id"], user_id, assignee_id, description, due, draft["id"]),
+        )
+    else:
+        cur.execute(
+            """UPDATE action_item_drafts SET review_status = 'rejected', reviewed_by = %s,
+                reviewed_at = now() WHERE id = %s""",
+            (user_id, draft["id"]),
+        )
+    return _meeting_details(cur, meeting, user_id)
+
 
 def _decision_description(event):
     data = _body(event, {"description"})
@@ -1089,6 +1345,21 @@ def _dispatch(cur, event, method, path, profile):
                 cur, match[1], user_id, owner_only=True, lock=True, editing=True
             )
             return _retry_transcription(cur, meeting, match[2], user_id)
+    elif match := re.fullmatch(r"/meetings/([^/]+)/summaries(?:/([^/]+))?", path):
+        meeting = _meeting(
+            cur, match[1], user_id, owner_only=True, lock=True, editing=True
+        )
+        if match[2] is None and method == "POST":
+            return _generate_summary(cur, event, meeting, user_id)
+        if match[2] is not None and method == "PATCH":
+            return _review_summary(cur, event, meeting, match[2], user_id)
+    elif (
+        match := re.fullmatch(r"/meetings/([^/]+)/action-item-drafts/([^/]+)", path)
+    ) and method == "PATCH":
+        meeting = _meeting(
+            cur, match[1], user_id, owner_only=True, lock=True, editing=True
+        )
+        return _review_action_draft(cur, event, meeting, match[2], user_id)
     elif match := re.fullmatch(r"/meetings/([^/]+)/decisions(?:/([^/]+))?", path):
         # Like notes and recordings, decisions are recorded only by the owner.
         # The lock orders these after (and so rejects them during) deletion.
