@@ -1782,7 +1782,265 @@ class ApiPermissionTests(unittest.TestCase):
         )
         self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 1)
         self.assertEqual(self.scalar("SELECT description FROM decisions"), "Original")
+    def search(self, term=None, subject="owner"):
+        request = event("GET", "/search", subject)
+        if term is not None:
+            request["queryStringParameters"] = {"q": term}
+        result = self.handler.lambda_handler(request, None)
+        return result["statusCode"], json.loads(result["body"])
 
+    def add_meeting(self, title, owner=OWNER, starts="now()", members=()):
+        meeting_id = str(uuid4())
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                f"INSERT INTO meetings(id,owner_id,title,starts_at,ends_at) "
+                f"VALUES(%s,%s,%s,{starts},{starts}+interval '1 hour')",
+                (meeting_id, owner, title),
+            )
+            for user_id in members:
+                cur.execute(
+                    "INSERT INTO meeting_participants(meeting_id,user_id) VALUES(%s,%s)",
+                    (meeting_id, user_id),
+                )
+        return meeting_id
+
+    def add_decision_row(self, meeting_id, description, author=OWNER):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO decisions(meeting_id,author_id,description) VALUES(%s,%s,%s) RETURNING id",
+                (meeting_id, author, description),
+            )
+            return str(cur.fetchone()[0])
+
+    def add_action_row(self, meeting_id, description, assignee=MEMBER):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO action_items(meeting_id,created_by,assignee_id,description,due_at) "
+                "VALUES(%s,%s,%s,%s,now()+interval '1 day') RETURNING id",
+                (meeting_id, OWNER, assignee, description),
+            )
+            return str(cur.fetchone()[0])
+
+    def test_search_finds_titles_decisions_and_action_items(self):
+        decision_id = self.add_decision_row(MEETING, "Adopt the quarterly roadmap")
+        status, data = self.search("our meeting")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["results"]), 1)
+        title_hit = data["results"][0]
+        self.assertEqual(
+            (title_hit["matchType"], title_hit["meetingId"], title_hit["itemId"]),
+            ("meeting", MEETING, None),
+        )
+        self.assertEqual(title_hit["title"], "Our meeting")
+        self.assertIsNotNone(title_hit["startsAt"])
+
+        _, data = self.search("roadmap")
+        self.assertEqual(len(data["results"]), 1)
+        hit = data["results"][0]
+        self.assertEqual(
+            (hit["matchType"], hit["meetingId"], hit["itemId"], hit["title"]),
+            ("decision", MEETING, decision_id, "Our meeting"),
+        )
+        self.assertEqual(hit["text"], "Adopt the quarterly roadmap")
+
+        _, data = self.search("assigned work")
+        self.assertEqual(len(data["results"]), 1)
+        hit = data["results"][0]
+        self.assertEqual(
+            (hit["matchType"], hit["meetingId"], hit["itemId"]),
+            ("action_item", MEETING, ITEM),
+        )
+
+    def test_search_is_case_insensitive_partial_and_trims_input(self):
+        self.add_decision_row(MEETING, "Adopt the Quarterly Roadmap")
+        for term in ["QUARTERLY", "terly road", "  roadmap  "]:
+            with self.subTest(term=term):
+                status, data = self.search(term)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(data["results"]), 1)
+
+    def test_search_one_term_can_match_all_three_kinds_in_one_meeting(self):
+        self.add_decision_row(MEETING, "Budget approved")
+        self.add_action_row(MEETING, "Send budget summary")
+        with self.db, self.db.cursor() as cur:
+            cur.execute("UPDATE meetings SET title='Budget review' WHERE id=%s", (MEETING,))
+        _, data = self.search("budget")
+        self.assertEqual(
+            sorted(r["matchType"] for r in data["results"]),
+            ["action_item", "decision", "meeting"],
+        )
+        self.assertEqual({r["meetingId"] for r in data["results"]}, {MEETING})
+
+    def test_participant_can_search_the_meeting_they_are_in(self):
+        self.add_decision_row(MEETING, "Hire a designer")
+        status, data = self.search("designer", "member")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["meetingId"] for r in data["results"]], [MEETING])
+
+    def test_search_never_returns_meetings_the_user_cannot_access(self):
+        # Matching content exists only in OTHER_MEETING.
+        self.add_decision_row(OTHER_MEETING, "Confidential acquisition plan", OTHER_OWNER)
+        self.add_action_row(OTHER_MEETING, "Confidential layoffs list", OTHER_OWNER)
+        for subject in ["owner", "member", "outsider"]:
+            for term in ["private meeting", "confidential", "acquisition", "layoffs"]:
+                with self.subTest(subject=subject, term=term):
+                    status, data = self.search(term, subject)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(data, {"results": [], "truncated": False})
+        # The rightful owner still finds it.
+        _, data = self.search("confidential", "other-owner")
+        self.assertEqual(len(data["results"]), 2)
+        # An outsider gets the same empty shape as for a term that matches nothing,
+        # so the response cannot reveal that hidden matches exist.
+        self.assertEqual(
+            self.search("confidential", "outsider"),
+            self.search("zzz-no-such-thing", "outsider"),
+        )
+
+    def test_search_only_returns_matches_from_accessible_meetings_when_mixed(self):
+        self.add_decision_row(MEETING, "Shared launch date")
+        self.add_decision_row(OTHER_MEETING, "Secret launch date", OTHER_OWNER)
+        _, data = self.search("launch date")
+        self.assertEqual([r["meetingId"] for r in data["results"]], [MEETING])
+        _, data = self.search("launch date", "other-owner")
+        self.assertEqual([r["meetingId"] for r in data["results"]], [OTHER_MEETING])
+
+    def test_assignee_outside_the_meeting_cannot_find_its_content(self):
+        # Assigned work does not grant access to the whole meeting's records.
+        item = self.add_action_row(MEETING, "Prepare outsider handoff", OUTSIDER)
+        status, data = self.search("handoff", "outsider")
+        self.assertEqual((status, data["results"]), (200, []))
+        self.assertTrue(item)
+
+    def test_search_results_stop_when_access_is_revoked(self):
+        self.add_decision_row(MEETING, "Approve vendor contract")
+        self.assertEqual(len(self.search("vendor", "member")[1]["results"]), 1)
+        self.assertEqual(
+            self.call("DELETE", f"/meetings/{MEETING}/participants/{MEMBER}")[0], 200
+        )
+        self.assertEqual(self.search("vendor", "member")[1]["results"], [])
+        self.assertEqual(len(self.search("vendor", "owner")[1]["results"]), 1)
+
+    def test_search_hides_meetings_being_deleted_and_deleted_meetings(self):
+        self.add_decision_row(MEETING, "Approve vendor contract")
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE meetings SET deletion_started_at = now() WHERE id = %s",
+                (MEETING,),
+            )
+        for term in ["vendor", "our meeting", "assigned work"]:
+            with self.subTest(term=term):
+                self.assertEqual(self.search(term)[1]["results"], [])
+        with self.db, self.db.cursor() as cur:
+            cur.execute("UPDATE meetings SET deletion_started_at = NULL WHERE id = %s", (MEETING,))
+        self.assertEqual(len(self.search("vendor")[1]["results"]), 1)
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        self.assertEqual(self.search("vendor")[1]["results"], [])
+
+    def test_search_reflects_edited_records(self):
+        decision_id = self.add_decision_row(MEETING, "Original wording")
+        self.call(
+            "PATCH",
+            self.decision_path(decision_id),
+            "owner",
+            {"description": "Revised wording"},
+        )
+        self.assertEqual(self.search("original")[1]["results"], [])
+        self.assertEqual(len(self.search("revised")[1]["results"]), 1)
+
+    def test_search_empty_result_is_a_successful_empty_response(self):
+        status, data = self.search("nothing matches this")
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"results": [], "truncated": False})
+
+    def test_search_rejects_missing_blank_oversized_and_invalid_terms(self):
+        for term in [None, "", "   ", "\t\n", "x" * 101, "bad\x00term"]:
+            with self.subTest(term=term):
+                status, data = self.search(term)
+                self.assertEqual(status, 400)
+                self.assertIn("message", data)
+        # The limit itself is allowed.
+        self.assertEqual(self.search("x" * 100)[0], 200)
+        request = event("GET", "/search")
+        request["queryStringParameters"] = {"q": 42}
+        self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 400)
+
+    def test_search_treats_wildcards_literally(self):
+        with self.db, self.db.cursor() as cur:
+            cur.execute("UPDATE meetings SET title='Plan A' WHERE id=%s", (MEETING,))
+        pct = self.add_meeting("Hit 100% of goals")
+        under = self.add_meeting("snake_case naming")
+        bang = self.add_meeting("Ship it! today")
+        for term, expected in [("%", pct), ("_", under), ("!", bang), ("100%", pct)]:
+            with self.subTest(term=term):
+                _, data = self.search(term)
+                self.assertEqual([r["meetingId"] for r in data["results"]], [expected])
+        # "%" and "_" must not behave as match-everything wildcards.
+        self.assertEqual(self.search("P%A")[1]["results"], [])
+        self.assertEqual(self.search("Pl_n")[1]["results"], [])
+
+    def test_search_is_safe_against_sql_injection_attempts(self):
+        for term in ["' OR '1'='1", "'; DROP TABLE meetings; --", "%' OR TRUE --"]:
+            with self.subTest(term=term):
+                status, data = self.search(term)
+                self.assertEqual((status, data["results"]), (200, []))
+        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
+
+    def test_search_orders_newest_meeting_first(self):
+        old = self.add_meeting("Budget old", starts="now() - interval '30 days'")
+        new = self.add_meeting("Budget new", starts="now() + interval '30 days'")
+        mid = self.add_meeting("Budget mid", starts="now()")
+        _, data = self.search("budget")
+        self.assertEqual([r["meetingId"] for r in data["results"]], [new, mid, old])
+
+    def test_search_limits_results_and_reports_truncation(self):
+        for number in range(50):
+            self.add_decision_row(MEETING, f"Capped item {number}")
+        _, data = self.search("capped item")
+        self.assertEqual((len(data["results"]), data["truncated"]), (50, False))
+        self.add_decision_row(MEETING, "Capped item 50")
+        _, data = self.search("capped item")
+        self.assertEqual((len(data["results"]), data["truncated"]), (50, True))
+
+    def test_search_results_expose_only_the_documented_fields(self):
+        self.add_decision_row(MEETING, "Adopt the roadmap")
+        _, data = self.search("roadmap")
+        self.assertEqual(set(data), {"results", "truncated"})
+        self.assertEqual(
+            set(data["results"][0]),
+            {"meetingId", "title", "startsAt", "matchType", "text", "itemId"},
+        )
+
+    def test_search_truncates_long_matching_text_in_results(self):
+        self.add_decision_row(MEETING, "needle " + "x" * 1500)
+        _, data = self.search("needle")
+        self.assertEqual(len(data["results"][0]["text"]), 300)
+
+    def test_search_requires_an_authorizer_identity(self):
+        request = event("GET", "/search")
+        request["requestContext"] = {}
+        request["headers"] = {"X-Auth-Token": "forged-token"}
+        request["queryStringParameters"] = {"q": "meeting"}
+        self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 401)
+
+    def test_search_only_supports_get(self):
+        for method in ["POST", "PATCH", "DELETE"]:
+            with self.subTest(method=method):
+                request = event(method, "/search")
+                request["queryStringParameters"] = {"q": "meeting"}
+                self.assertEqual(
+                    self.handler.lambda_handler(request, None)["statusCode"], 404
+                )
+
+    def test_search_database_failure_is_sanitized(self):
+        with patch.object(
+            self.handler, "_search", side_effect=RuntimeError("secret-database-detail")
+        ):
+            status, data = self.search("meeting")
+        self.assertEqual(status, 500)
+        self.assertNotIn("secret", json.dumps(data))
+        self.assertEqual(self.search("meeting")[0], 200)
+        
     def test_directory_only_exposes_display_names_and_ids(self):
         status, data = self.call("GET", "/users")
         self.assertEqual(status, 200)

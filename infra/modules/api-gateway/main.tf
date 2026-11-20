@@ -28,6 +28,7 @@ locals {
     "/users"                                                           = ["get"]
     "/action-items"                                                    = ["get"]
     "/action-items/{itemId}"                                           = ["patch"]
+    "/search"                                                          = ["get"]
   }
 }
 

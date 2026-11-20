@@ -28,6 +28,8 @@ UPLOAD_FORM_SECONDS = 15 * 60
 MAX_TRANSCRIPT_CHARS = 500_000
 MAX_REASON_CHARS = 500
 MAX_DECISION_CHARS = 2000
+MAX_SEARCH_CHARS = 100
+SEARCH_LIMIT = 50
 # A new attempt's start request may still be in flight for this long, so its
 # job can't yet be looked up; checking sooner could start a duplicate job.
 TRANSCRIPTION_START_GRACE = "1 minute"
@@ -1272,6 +1274,39 @@ def _edit_decision(cur, event, meeting, decision_id, user_id):
         raise ApiError(404, "Decision not found.")
     return _meeting_details(cur, meeting, user_id)
 
+def _search(cur, event, user_id):
+    params = event.get("queryStringParameters") or {}
+    term = _text(params.get("q", ""), "search term", maximum=MAX_SEARCH_CHARS, required=True)
+    # Treat the term literally: escape LIKE wildcards with "!".
+    pattern = "%" + re.sub(r"([!%_])", r"!\1", term) + "%"
+    # `visible` is the only source of meetings, so every branch is limited to
+    # meetings the caller owns or participates in. Meetings being deleted are hidden.
+    cur.execute(
+        """WITH visible AS (
+                SELECT m.id, m.title, m.starts_at FROM meetings m
+                WHERE m.deletion_started_at IS NULL AND (m.owner_id = %(u)s OR EXISTS (
+                    SELECT 1 FROM meeting_participants p
+                    WHERE p.meeting_id = m.id AND p.user_id = %(u)s)))
+            SELECT v.id AS "meetingId", v.title, v.starts_at AS "startsAt",
+                'meeting'::text AS "matchType", left(v.title, 300) AS text,
+                NULL::uuid AS "itemId"
+                FROM visible v WHERE v.title ILIKE %(p)s ESCAPE '!'
+            UNION ALL
+            SELECT v.id, v.title, v.starts_at, 'decision', left(d.description, 300), d.id
+                FROM visible v JOIN decisions d ON d.meeting_id = v.id
+                WHERE d.description ILIKE %(p)s ESCAPE '!'
+            UNION ALL
+            SELECT v.id, v.title, v.starts_at, 'action_item', left(a.description, 300), a.id
+                FROM visible v JOIN action_items a ON a.meeting_id = v.id
+                WHERE a.description ILIKE %(p)s ESCAPE '!'
+            ORDER BY "startsAt" DESC, "meetingId", "matchType", "itemId"
+            LIMIT %(n)s""",
+        {"u": user_id, "p": pattern, "n": SEARCH_LIMIT + 1},
+    )
+    rows = [dict(row) for row in cur.fetchall()]
+    return response(
+        200, {"results": rows[:SEARCH_LIMIT], "truncated": len(rows) > SEARCH_LIMIT}
+    )
 
 def _dispatch(cur, event, method, path, profile):
     user_id = profile["id"]
@@ -1293,6 +1328,8 @@ def _dispatch(cur, event, method, path, profile):
                 "currentUserId": str(user_id),
             },
         )
+    elif path == "/search" and method == "GET":
+        return _search(cur, event, user_id)
     elif path == "/meetings":
         if method == "POST":
             return _create_meeting(cur, event, profile)
