@@ -136,7 +136,22 @@ MEETING_COLUMNS = """m.id, m.owner_id AS "ownerId", m.title, m.description,
     (m.deletion_started_at IS NOT NULL) AS deleting"""
 ACTION_COLUMNS = '''a.id, a.meeting_id AS "meetingId", a.assignee_id AS "assigneeId",
     a.description, a.due_at AS "dueAt", a.status, a.progress_notes AS "progressNotes",
-    a.completed_at AS "completedAt"'''
+    a.completed_at AS "completedAt", a.created_by AS "createdById",
+    a.created_at AS "createdAt", a.updated_at AS "updatedAt"'''
+# Pass {"user": <profile id>} plus any parameters the appended filter uses.
+ACTION_DETAIL_SELECT = f'''SELECT {ACTION_COLUMNS}, m.title AS "meetingTitle",
+        m.starts_at AS "meetingStartsAt", assignee.display_name AS "assigneeName",
+        creator.display_name AS "createdByName",
+        (a.created_by = %(user)s) AS "createdByMe",
+        (a.assignee_id = %(user)s) AS "assignedToMe",
+        (a.assignee_id = %(user)s AND a.status <> 'cancelled'
+            AND m.deletion_started_at IS NULL) AS "canUpdateProgress",
+        (m.owner_id = %(user)s AND m.deletion_started_at IS NULL) AS "canManage"
+    FROM action_items a JOIN meetings m ON m.id = a.meeting_id
+    JOIN users assignee ON assignee.id = a.assignee_id
+    JOIN users creator ON creator.id = a.created_by'''
+MAX_ACTION_CHARS = 2000
+PROGRESS_STATUSES = ("open", "in_progress", "completed")
 RECORDING_COLUMNS = '''f.id, f.original_name AS "fileName", f.size_bytes AS "sizeBytes",
     u.display_name AS "uploadedByName", f.created_at AS "uploadedAt"'''
 
@@ -334,8 +349,9 @@ def _meeting_details(cur, meeting, user_id):
     )
     meeting["decisions"] = [dict(row) for row in cur.fetchall()]
     cur.execute(
-        f'SELECT {ACTION_COLUMNS}, u.display_name AS "assigneeName", (a.assignee_id = %s) AS "canUpdateProgress" FROM action_items a JOIN users u ON u.id = a.assignee_id WHERE a.meeting_id = %s ORDER BY a.due_at, a.id',
-        (user_id, meeting["id"]),
+        ACTION_DETAIL_SELECT
+        + " WHERE a.meeting_id = %(meeting)s ORDER BY a.due_at, a.id",
+        {"user": user_id, "meeting": meeting["id"]},
     )
     meeting["actionItems"] = [dict(row) for row in cur.fetchall()]
     # Unfinished uploads stay hidden until the API has confirmed them in S3.
@@ -763,7 +779,53 @@ def _participants(cur, event, method, meeting, user_id=None):
     return response(200, {"message": "Participants updated."})
 
 
+def _action_item(cur, item_id, user_id):
+    cur.execute(
+        ACTION_DETAIL_SELECT + " WHERE a.id = %(item)s",
+        {"user": user_id, "item": item_id},
+    )
+    return dict(cur.fetchone())
+
+
+def _assignee(cur, meeting_id, value):
+    """An assignee must be invited to the meeting (the owner always is)."""
+    if value is None:
+        raise ApiError(400, "Choose who this action item is assigned to.")
+    assignee_id = _uuid(value)
+    cur.execute(
+        """SELECT 1 FROM meetings m WHERE m.id = %s AND (m.owner_id = %s OR EXISTS (
+                SELECT 1 FROM meeting_participants p
+                WHERE p.meeting_id = m.id AND p.user_id = %s))""",
+        (meeting_id, assignee_id, assignee_id),
+    )
+    if not cur.fetchone():
+        raise ApiError(400, "Assign this item to someone invited to the meeting.")
+    return assignee_id
+
+
+def _create_action(cur, event, meeting, user_id):
+    data = _body(event, {"description", "assigneeId", "dueAt"})
+    description = _text(
+        data.get("description"),
+        "action item description",
+        maximum=MAX_ACTION_CHARS,
+        required=True,
+    )
+    assignee_id = _assignee(cur, meeting["id"], data.get("assigneeId"))
+    due = _timestamp(data.get("dueAt"), "due date")
+    cur.execute(
+        """INSERT INTO action_items (meeting_id, created_by, assignee_id, description, due_at)
+            VALUES (%s, %s, %s, %s, %s)""",
+        (meeting["id"], user_id, assignee_id, description, due),
+    )
+    details = _meeting_details(cur, meeting, user_id)
+    details["statusCode"] = 201
+    return details
+
+
 def _update_action(cur, event, item_id, profile):
+    """Assignees report progress; the meeting owner edits, reassigns or cancels."""
+    user_id = profile["id"]
     cur.execute(
         f"""SELECT {ACTION_COLUMNS}, m.owner_id AS "ownerId",
                 (m.deletion_started_at IS NOT NULL) AS "meetingDeleting"
@@ -772,29 +834,67 @@ def _update_action(cur, event, item_id, profile):
         (_uuid(item_id),),
     )
     item = cur.fetchone()
-    if not item or profile["id"] not in (item["assigneeId"], item["ownerId"]):
+    is_assignee = bool(item) and user_id == item["assigneeId"]
+    is_owner = bool(item) and user_id == item["ownerId"]
+    if not (is_assignee or is_owner):
         raise ApiError(404, "Action item not found or you don't have access.")
     if item["meetingDeleting"]:
         raise ApiError(409, DELETING_MESSAGE)
-    if profile["id"] != item["assigneeId"]:
-        raise ApiError(403, "Only the assignee can update this item's progress.")
-    data = _body(event, {"status", "progressNotes"})
+    allowed = set()
+    if is_assignee:
+        allowed |= {"status", "progressNotes"}
+    if is_owner:
+        allowed |= {"status", "description", "assigneeId", "dueAt"}
+    data = _body(event, allowed)
     if not data:
-        raise ApiError(400, "Choose a status or add progress notes.")
+        raise ApiError(400, "Choose a change to save.")
     status = data.get("status", item["status"])
-    if status not in ("open", "in_progress", "completed"):
-        raise ApiError(400, "Choose open, in progress, or completed.")
-    if item["status"] == "cancelled":
+    if status not in PROGRESS_STATUSES + (("cancelled",) if is_owner else ()):
+        raise ApiError(
+            400,
+            "Choose open, in progress, completed or cancelled."
+            if is_owner
+            else "Choose open, in progress, or completed.",
+        )
+    # Only the owner can touch a cancelled item, and only to edit or restore it.
+    if item["status"] == "cancelled" and (
+        not is_owner or status not in ("cancelled", "open")
+    ):
         raise ApiError(409, "This action item has been cancelled.")
+    # Cancelling and restoring belong to the owner; any other status change is
+    # progress, which only the assignee reports.
+    restoring = item["status"] == "cancelled" and status == "open"
+    if (
+        status != item["status"]
+        and status != "cancelled"
+        and not restoring
+        and not is_assignee
+    ):
+        raise ApiError(403, "Only the assignee can update this item's progress.")
     notes = _text(data.get("progressNotes", item["progressNotes"]), "progress notes")
+    description = item["description"]
+    if "description" in data:
+        description = _text(
+            data["description"],
+            "action item description",
+            maximum=MAX_ACTION_CHARS,
+            required=True,
+        )
+    assignee_id = item["assigneeId"]
+    if "assigneeId" in data:
+        assignee_id = _assignee(cur, item["meetingId"], data["assigneeId"])
+    due = (
+        _timestamp(data["dueAt"], "due date") if "dueAt" in data else item["dueAt"]
+    )
     cur.execute(
-        f"""UPDATE action_items AS a SET status=%s, progress_notes=%s,
+        """UPDATE action_items SET status=%s, progress_notes=%s, description=%s,
+            assignee_id=%s, due_at=%s,
             completed_at=CASE WHEN %s = 'completed'
                 THEN COALESCE(completed_at, GREATEST(now(), created_at)) ELSE NULL END
-            WHERE a.id=%s RETURNING {ACTION_COLUMNS}""",
-        (status, notes, status, item["id"]),
+            WHERE id=%s""",
+        (status, notes, description, assignee_id, due, status, item["id"]),
     )
-    return response(200, {"actionItem": dict(cur.fetchone())})
+    return response(200, {"actionItem": _action_item(cur, item["id"], user_id)})
 
 
 def _delete_meeting(cur, meeting):
@@ -952,15 +1052,23 @@ def _dispatch(cur, event, method, path, profile):
             )
             return response(200, {"meetings": [dict(row) for row in cur.fetchall()]})
     elif path == "/action-items" and method == "GET":
+        # Items assigned to you, plus every item in meetings you own.
         cur.execute(
-            f"""SELECT {ACTION_COLUMNS}, (a.assignee_id = %s) AS "canUpdateProgress"
-                FROM action_items a JOIN meetings m ON m.id = a.meeting_id
-                WHERE a.assignee_id = %s OR m.owner_id = %s ORDER BY a.due_at, a.id""",
-            (user_id, user_id, user_id),
+            ACTION_DETAIL_SELECT
+            + """ WHERE a.assignee_id = %(user)s OR a.created_by = %(user)s
+                OR m.owner_id = %(user)s ORDER BY a.due_at, a.id""",
+            {"user": user_id},
         )
         return response(200, {"actionItems": [dict(row) for row in cur.fetchall()]})
     elif (match := re.fullmatch(r"/action-items/([^/]+)", path)) and method == "PATCH":
         return _update_action(cur, event, match[1], profile)
+    elif (
+        match := re.fullmatch(r"/meetings/([^/]+)/action-items", path)
+    ) and method == "POST":
+        meeting = _meeting(
+            cur, match[1], user_id, owner_only=True, lock=True, editing=True
+        )
+        return _create_action(cur, event, meeting, user_id)
     elif match := re.fullmatch(
         r"/meetings/([^/]+)/recordings(?:/([^/]+)(/transcripts)?)?", path
     ):

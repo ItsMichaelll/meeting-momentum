@@ -127,15 +127,7 @@ export type MeetingDetails = MeetingSummary & {
     authorName: string;
     createdAt: string;
   }[];
-  actionItems: {
-    id: string;
-    description: string;
-    assigneeName: string;
-    dueAt: string;
-    status: string;
-    progressNotes: string;
-    completedAt: string | null;
-  }[];
+  actionItems: ActionItem[];
   // Absent when the deployed API predates recording uploads.
   recordings?: Recording[];
 };
@@ -159,6 +151,40 @@ export type Transcript = {
   reviewStatus: "pending" | "approved" | "rejected";
   reviewedByName: string | null;
   reviewedAt: string | null;
+};
+export type ActionItemStatus =
+  "open" | "in_progress" | "completed" | "cancelled";
+export type ActionItem = {
+  id: string;
+  meetingId: string;
+  meetingTitle: string;
+  meetingStartsAt: string;
+  description: string;
+  assigneeId: string;
+  assigneeName: string;
+  createdById: string;
+  createdByName: string;
+  dueAt: string;
+  status: ActionItemStatus;
+  progressNotes: string;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  createdByMe: boolean;
+  assignedToMe: boolean;
+  // Only the assignee reports progress; only the meeting owner edits,
+  // reassigns or cancels.
+  canUpdateProgress: boolean;
+  canManage: boolean;
+};
+export type ActionItemInput = {
+  description: string;
+  assigneeId: string;
+  dueAt: string;
+};
+export type ActionItemChanges = Partial<ActionItemInput> & {
+  status?: ActionItemStatus;
+  progressNotes?: string;
 };
 export type MeetingInput = {
   title: string;
@@ -196,7 +222,7 @@ export function updateMeeting(
 export const MAX_DECISION_LENGTH = 2000;
 
 export function createDecision(
-  meetingId: string, 
+  meetingId: string,
   description: string,
 ): Promise<{ meeting: MeetingDetails }> {
   return request(`/meetings/${encodeURIComponent(meetingId)}/decisions`, {
@@ -312,4 +338,30 @@ export function saveTranscript(
     `/meetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}`,
     { method: "PATCH", body: JSON.stringify({ text, approved }) },
   );
+}
+
+export function fetchActionItems(
+  signal?: AbortSignal,
+): Promise<{ actionItems: ActionItem[] }> {
+  return request("/action-items", { signal });
+}
+
+export function createActionItem(
+  meetingId: string,
+  item: ActionItemInput,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(`/meetings/${encodeURIComponent(meetingId)}/action-items`, {
+    method: "POST",
+    body: JSON.stringify(item),
+  });
+}
+
+export function updateActionItem(
+  id: string,
+  changes: ActionItemChanges,
+): Promise<{ actionItem: ActionItem }> {
+  return request(`/action-items/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(changes),
+  });
 }
