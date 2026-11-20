@@ -24,6 +24,7 @@ import { MeetingDialog } from "./meeting-dialog";
 import { MeetingDecisions } from "./meeting-decisions";
 import { MeetingForm } from "./meeting-form";
 import { MeetingRecordings } from "./meeting-recordings";
+import { MeetingSummaries } from "./meeting-summaries";
 import { SuccessNotice } from "./success-notice";
 import { useUploadsInProgress } from "./upload-provider";
 
@@ -41,6 +42,14 @@ export function MeetingDetailsContent() {
   const id = useSearchParams().get("id") ?? "";
   const [meeting, setMeeting] = useState<MeetingDetails | null>(null);
   const [users, setUsers] = useState<User[]>([]);
+  const refreshSummaries = useCallback(
+    (summaries: MeetingDetails["summaries"]) => {
+      setMeeting((current) =>
+        current?.id === id ? { ...current, summaries } : current,
+      );
+    },
+    [id],
+  );
   const prepare = useCallback(
     async (signal: AbortSignal) => {
       if (
@@ -74,6 +83,7 @@ export function MeetingDetailsContent() {
           meeting={meeting}
           users={users}
           onChange={setMeeting}
+          onSummaryRefresh={refreshSummaries}
         />
       )}
     </AuthGate>
@@ -84,10 +94,12 @@ function MeetingDetailView({
   meeting,
   users,
   onChange,
+  onSummaryRefresh,
 }: {
   meeting: MeetingDetails;
   users: User[];
   onChange: (meeting: MeetingDetails) => void;
+  onSummaryRefresh: (summaries: MeetingDetails["summaries"]) => void;
 }) {
   const router = useRouter();
   const [deleting, setDeleting] = useState(false);
@@ -209,6 +221,11 @@ function MeetingDetailView({
       )}
       <div className="meeting-detail-layout">
         <div className="meeting-main-column">
+          <MeetingSummaries
+            meeting={meeting}
+            onChange={onChange}
+            onRefresh={onSummaryRefresh}
+          />
           <section className="meeting-section" aria-labelledby="agenda-heading">
             <h2 id="agenda-heading">Agenda</h2>
             {meeting.agenda ? (
@@ -219,6 +236,7 @@ function MeetingDetailView({
           </section>
           <MeetingNotes meeting={meeting} onChange={onChange} />
           <MeetingRecordings meeting={meeting} onChange={onChange} />
+
           <MeetingDecisions meeting={meeting} onChange={onChange} />
           <MeetingActionItems meeting={meeting} onChange={onChange} />
         </div>
@@ -323,6 +341,7 @@ function MeetingDetailView({
       )}
       {editing && (
         <MeetingDialog
+          compact
           title="Edit meeting"
           pending={pending}
           onClose={() => setEditing(false)}

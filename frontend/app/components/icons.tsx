@@ -4,11 +4,35 @@ type IconName =
   | "arrow"
   | "calendar"
   | "check"
+  | "summary"
+  | "pencil"
+  | "person"
   | "note"
   | "check-circle"
   | "close"
   | "refresh";
 const paths: Record<IconName, ReactNode> = {
+  pencil: (
+    <>
+      <path d="m4 20 4.5-1 12-12a2.5 2.5 0 0 0-3.5-3.5l-12 12L4 20Z" />
+      <path d="m15 5.5 3.5 3.5" />
+    </>
+  ),
+  person: (
+    <>
+      <circle cx="12" cy="8" r="3.5" />
+      <path d="M5 21v-2a7 7 0 0 1 14 0v2" />
+    </>
+  ),
+  summary: (
+    <>
+      <path d="M11.5 21H4.8A1.8 1.8 0 0 1 3 19.2V4a2 2 0 0 1 2-2h8l5 5v5M13 2v5h5M6.5 9h4.8m-4.8 3h7.2m-7.2 3h5.4" />
+      <g fill="currentColor" stroke="none">
+        <path d="M17.2 12.7c.6 3.1 1.7 4.3 4.5 5-2.8.7-3.9 1.9-4.5 5-.7-3.1-1.8-4.3-4.6-5 2.8-.7 3.9-1.9 4.6-5Z" />
+        <path d="m21.5 10.6.6 1.7 1.7.7-1.7.6-.6 1.8-.7-1.8-1.7-.6 1.7-.7Z" />
+      </g>
+    </>
+  ),
   refresh: (
     <>
       <path d="M20 7v5h-5M4 17v-5h5" />
