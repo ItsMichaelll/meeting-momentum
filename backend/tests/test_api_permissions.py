@@ -1176,9 +1176,15 @@ class ApiPermissionTests(unittest.TestCase):
             "POST", self.decision_path(), subject, {"description": description}
         )
 
+    def recorded(self, description="Ship on Friday", subject="owner"):
+        """Record a decision, failing with the response body if it was refused."""
+        status, data = self.add_decision(description, subject)
+        self.assertEqual(status, 201, data)
+        return data["meeting"]["decisions"][-1]
+
     def test_owner_records_decision_with_author_time_and_meeting(self):
         status, data = self.add_decision("  Ship on Friday  ")
-        self.assertEqual(status, 201)
+        self.assertEqual(status, 201, data)
         self.assertEqual(len(data["meeting"]["decisions"]), 1)
         decision = data["meeting"]["decisions"][0]
         self.assertEqual(decision["description"], "Ship on Friday")
@@ -1194,8 +1200,7 @@ class ApiPermissionTests(unittest.TestCase):
         )
 
     def test_owner_edits_decision_without_changing_author_or_recorded_time(self):
-        _, created = self.add_decision("Original")
-        before = created["meeting"]["decisions"][0]
+        before = self.recorded("Original")
         status, data = self.call(
             "PATCH",
             self.decision_path(before["id"]),
@@ -1208,10 +1213,16 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(after["description"], "Revised")
         for field in ("id", "authorId", "authorName", "createdAt"):
             self.assertEqual(after[field], before[field])
+        # The database trigger moves updatedAt forward, so edits are visible.
+        self.assertEqual(before["updatedAt"], before["createdAt"])
+        self.assertGreater(
+            datetime.fromisoformat(after["updatedAt"]),
+            datetime.fromisoformat(after["createdAt"]),
+        )
 
     def test_decisions_persist_for_later_requests_and_participants(self):
-        self.add_decision("First")
-        self.add_decision("Second")
+        self.recorded("First")
+        self.recorded("Second")
         # Every call is a new request, as after a refresh or signing in again.
         for subject in ("owner", "member"):
             _, data = self.call("GET", f"/meetings/{MEETING}", subject)
@@ -1222,13 +1233,14 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(self.scalar("SELECT count(*) FROM decisions"), 2)
 
     def test_decisions_belong_to_their_own_meeting(self):
-        self.add_decision("Ours")
-        _, theirs = self.call(
+        self.recorded("Ours")
+        status, theirs = self.call(
             "POST",
             self.decision_path(meeting=OTHER_MEETING),
             "other-owner",
             {"description": "Theirs"},
         )
+        self.assertEqual(status, 201, theirs)
         theirs_id = theirs["meeting"]["decisions"][0]["id"]
         _, ours = self.call("GET", f"/meetings/{MEETING}")
         self.assertEqual(
@@ -1260,8 +1272,7 @@ class ApiPermissionTests(unittest.TestCase):
         )
 
     def test_empty_or_invalid_decisions_are_rejected(self):
-        _, created = self.add_decision("Keep me")
-        decision_id = created["meeting"]["decisions"][0]["id"]
+        decision_id = self.recorded("Keep me")["id"]
         for body in [
             {},
             {"description": ""},
@@ -1297,8 +1308,7 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(self.add_decision("x" * 2000)[0], 201)
 
     def test_only_meeting_owner_can_record_or_edit_decisions(self):
-        _, created = self.add_decision("Original")
-        decision_id = created["meeting"]["decisions"][0]["id"]
+        decision_id = self.recorded("Original")["id"]
         for subject, expected in (
             ("member", 403),
             ("outsider", 404),
@@ -1336,8 +1346,7 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(len(seen["meeting"]["decisions"]), 1)
 
     def test_decisions_cannot_change_while_meeting_is_being_deleted(self):
-        _, created = self.add_decision("Original")
-        decision_id = created["meeting"]["decisions"][0]["id"]
+        decision_id = self.recorded("Original")["id"]
         with self.db, self.db.cursor() as cur:
             cur.execute(
                 "UPDATE meetings SET deletion_started_at = now() WHERE id = %s",
