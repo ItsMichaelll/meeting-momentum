@@ -193,6 +193,29 @@ export function updateMeeting(
   });
 }
 
+export const MAX_DECISION_LENGTH = 2000;
+
+export function createDecision(
+  meetingId: string, 
+  description: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(`/meetings/${encodeURIComponent(meetingId)}/decisions`, {
+    method: "POST",
+    body: JSON.stringify({ description }),
+  });
+}
+
+export function updateDecision(
+  meetingId: string,
+  decisionId: string,
+  description: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(
+    `/meetings/${encodeURIComponent(meetingId)}/decisions/${encodeURIComponent(decisionId)}`,
+    { method: "PATCH", body: JSON.stringify({ description }) },
+  );
+}
+
 export function deleteMeeting(id: string): Promise<{ message: string }> {
   return request(`/meetings/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

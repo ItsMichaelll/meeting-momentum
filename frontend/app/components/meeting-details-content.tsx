@@ -16,6 +16,7 @@ import { meetingChanges } from "../lib/meeting-changes";
 import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
+import {MeetingDecisions} from "./meeting-decisions"
 import { MeetingForm } from "./meeting-form";
 import { MeetingRecordings } from "./meeting-recordings";
 import { SuccessNotice } from "./success-notice";
@@ -213,9 +214,9 @@ function MeetingDetailView({
           </section>
           <MeetingNotes meeting={meeting} onChange={onChange} />
           <MeetingRecordings meeting={meeting} onChange={onChange} />
+          <MeetingDecisions meeting={meeting} onChange={onChange} />
           <section
             className="meeting-section"
-            aria-labelledby="decisions-heading"
           >
             <div className="meeting-section-heading">
               <h2 id="decisions-heading">Decisions</h2>

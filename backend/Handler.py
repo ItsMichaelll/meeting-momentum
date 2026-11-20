@@ -26,6 +26,7 @@ UPLOAD_FORM_SECONDS = 15 * 60
 # Several hours of speech; far below API Gateway's request size limit.
 MAX_TRANSCRIPT_CHARS = 500_000
 MAX_REASON_CHARS = 500
+MAX_DECISION_CHARS = 2000
 # A new attempt's start request may still be in flight for this long, so its
 # job can't yet be looked up; checking sooner could start a duplicate job.
 TRANSCRIPTION_START_GRACE = "1 minute"
@@ -327,7 +328,7 @@ def _meeting_details(cur, meeting, user_id):
     meeting["participants"] = [dict(row) for row in cur.fetchall()]
     cur.execute(
         """SELECT d.id, d.description, d.author_id AS "authorId", u.display_name AS "authorName",
-            d.created_at AS "createdAt" FROM decisions d JOIN users u ON u.id = d.author_id
+            d.created_at AS "createdAt", d.updated_at AS "updatedAt" FROM decisions d JOIN users u ON u.id = d.author_id
             WHERE d.meeting_id = %s ORDER BY d.created_at, d.id""",
         (meeting["id"],),
     )
@@ -879,6 +880,42 @@ def _delete_meeting(cur, meeting):
     cur.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
     return response(200, {"message": "Meeting deleted."})
 
+def _decision_description(event):
+    data = _body(event, {"description"})
+    return _text(
+        data.get("description"),
+        "decision",
+        maximum=MAX_DECISION_CHARS,
+        required=True,
+    )
+
+
+def _record_decision(cur, event, meeting, user_id):
+    # Author and recorded time come from the verified identity and the database
+    # clock; the meeting comes from the URL. None of them is accepted in the body.
+    description = _decision_description(event)
+    cur.execute(
+        "INSERT INTO decisions (meeting_id, author_id, description) VALUES (%s, %s, %s)",
+        (meeting["id"], user_id, description),
+    )
+    details = _meeting_details(cur, meeting, user_id)
+    details["statusCode"] = 201
+    return details
+
+
+def _edit_decision(cur, event, meeting, decision_id, user_id):
+    decision_id = _uuid(decision_id)
+    description = _decision_description(event)
+    # Matching on the URL's meeting stops a decision being changed through
+    # another meeting's route. Author and recorded time are never rewritten.
+    cur.execute(
+        "UPDATE decisions SET description = %s WHERE id = %s AND meeting_id = %s RETURNING id",
+        (description, decision_id, meeting["id"]),
+    )
+    if not cur.fetchone():
+        raise ApiError(404, "Decision not found.")
+    return _meeting_details(cur, meeting, user_id)
+
 
 def _dispatch(cur, event, method, path, profile):
     user_id = profile["id"]
@@ -944,6 +981,18 @@ def _dispatch(cur, event, method, path, profile):
                 cur, match[1], user_id, owner_only=True, lock=True, editing=True
             )
             return _retry_transcription(cur, meeting, match[2], user_id)
+    elif match := re.fullmatch(r"/meetings/([^/]+)/decisions(?:/([^/]+))?", path):
+        # Like notes and recordings, decisions are recorded only by the owner.
+        # The lock orders these after (and so rejects them during) deletion.
+        if (match[2] is None and method == "POST") or (
+            match[2] is not None and method == "PATCH"
+        ):
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=True, lock=True, editing=True
+            )
+            if match[2] is None:
+                return _record_decision(cur, event, meeting, user_id)
+            return _edit_decision(cur, event, meeting, match[2], user_id)
     elif (
         match := re.fullmatch(r"/meetings/([^/]+)/transcripts/([^/]+)", path)
     ) and method == "PATCH":
