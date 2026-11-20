@@ -16,7 +16,7 @@ const date = (value: string) =>
 type State =
   | { kind: "idle" }
   | { kind: "loading" }
-  | { kind: "error"; message: string }
+  | { kind: "error"; term: string; message: string }
   | { kind: "done"; term: string; results: SearchResult[]; truncated: boolean };
 
 export function MeetingSearch() {
@@ -32,16 +32,18 @@ export function MeetingSearch() {
     setState({ kind: "loading" });
     try {
       const data = await searchMeetings(term, abort.signal);
-      if (!abort.signal.aborted)
-        setState({ kind: "done", term, ...data });
+      if (!abort.signal.aborted) setState({ kind: "done", term, ...data });
     } catch (error) {
       if (abort.signal.aborted) return;
       setState({
         kind: "error",
+        term,
         message:
           error instanceof Error
-            ? error.message
-            : "We couldn't complete that search. Please try again.",
+            ? error.message === "Please try again in a moment."
+              ? "Search couldn’t load."
+              : error.message
+            : "Search couldn't load.",
       });
     }
   }
@@ -59,7 +61,10 @@ export function MeetingSearch() {
   }
 
   return (
-    <section className="meeting-search" aria-labelledby="meeting-search-heading">
+    <section
+      className="meeting-search"
+      aria-labelledby="meeting-search-heading"
+    >
       <h2 id="meeting-search-heading" className="visually-hidden">
         Search meetings
       </h2>
@@ -67,14 +72,28 @@ export function MeetingSearch() {
         <label className="visually-hidden" htmlFor="meeting-search-input">
           Search meeting titles, decisions, and action items
         </label>
-        <input
-          id="meeting-search-input"
-          type="search"
-          value={query}
-          maxLength={100}
-          placeholder="Search titles, decisions, and action items"
-          onChange={(event) => setQuery(event.target.value)}
-        />
+        <div className="meeting-search-input">
+          <svg
+            viewBox="0 0 24 24"
+            width="18"
+            height="18"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            aria-hidden="true"
+          >
+            <circle cx="10.5" cy="10.5" r="6.5" />
+            <path d="m16 16 4 4" strokeLinecap="round" />
+          </svg>
+          <input
+            id="meeting-search-input"
+            type="search"
+            value={query}
+            maxLength={100}
+            placeholder="Search titles, decisions, and action items"
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </div>
         <button
           type="submit"
           className="button button-primary"
@@ -91,14 +110,17 @@ export function MeetingSearch() {
 
       <div aria-live="polite">
         {state.kind === "error" && (
-          <div className="auth-alert meeting-search-state" role="alert">
-            <p>{state.message}</p>
+          <div className="auth-alert meeting-search-error">
+            <p role="alert">{state.message}</p>
             <button
               type="button"
-              className="button button-secondary"
-              onClick={() => void run(query.trim())}
+              className="meeting-search-retry"
+              onClick={() => {
+                setQuery(state.term);
+                void run(state.term);
+              }}
             >
-              Try again
+              Retry
             </button>
           </div>
         )}
@@ -116,12 +138,16 @@ export function MeetingSearch() {
             </p>
             <ul className="meeting-record-list meeting-search-results">
               {state.results.map((result) => (
-                <li key={`${result.matchType}-${result.itemId ?? result.meetingId}`}>
+                <li
+                  key={`${result.matchType}-${result.itemId ?? result.meetingId}`}
+                >
                   <Link href={meetingUrl(result.meetingId)}>
-                    <span className="meeting-status">
-                      {matchLabel[result.matchType]}
-                    </span>
-                    <strong>{result.title}</strong>
+                    <div className="meeting-search-result-title">
+                      <strong>{result.title}</strong>
+                      <span className="meeting-status">
+                        {matchLabel[result.matchType]}
+                      </span>
+                    </div>
                     <span className="meeting-record-meta">
                       {date(result.startsAt)}
                     </span>

@@ -2159,11 +2159,23 @@ svg {
   gap: 12px;
   align-items: center;
 }
-.meeting-search-form input {
+.meeting-search-input {
+  position: relative;
   flex: 1;
   min-width: 0;
+}
+.meeting-search-input > svg {
+  position: absolute;
+  inset: 0 auto 0 14px;
+  margin-block: auto;
+  color: var(--muted);
+  pointer-events: none;
+}
+.meeting-search-form input {
+  width: 100%;
+  min-width: 0;
   min-height: 51px;
-  padding: 12px 14px;
+  padding: 12px 14px 12px 42px;
   border: 1px solid #cfd8e1;
   border-radius: 12px;
   background: white;
@@ -2185,6 +2197,27 @@ svg {
   cursor: default;
   transform: none;
 }
+.meeting-search-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 5px 8px 5px 12px;
+}
+.meeting-search-retry {
+  flex: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 11px;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 650;
+}
+.meeting-search-retry:hover {
+  background: #f6dcd8;
+}
 .meeting-search-state {
   margin-top: 16px;
 }
@@ -2203,6 +2236,15 @@ svg {
   justify-items: start;
   padding-block: 4px;
 }
+.meeting-search-result-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.meeting-search-results a .meeting-record-meta {
+  margin: 0;
+}
 .meeting-search-results a:hover strong {
   color: var(--blue-dark);
 }
@@ -2213,7 +2255,7 @@ svg {
   .meeting-search-form {
     flex-wrap: wrap;
   }
-  .meeting-search-form input {
+  .meeting-search-input {
     flex-basis: 100%;
   }
 }
