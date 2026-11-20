@@ -981,13 +981,13 @@ def _dispatch(cur, event, method, path, profile):
                 cur, match[1], user_id, owner_only=True, lock=True, editing=True
             )
             return _retry_transcription(cur, meeting, match[2], user_id)
-        elif match := re.fullmatch(r"/meetings/([^/]+)/decisions(?:/([^/]+))?", path):
+    elif match := re.fullmatch(r"/meetings/([^/]+)/decisions(?:/([^/]+))?", path):
         # Like notes and recordings, decisions are recorded only by the owner.
         # The lock orders these after (and so rejects them during) deletion.
-            if (match[2] is None and method == "POST") or (
+        if (match[2] is None and method == "POST") or (
             match[2] is not None and method == "PATCH"
         ):
-                meeting = _meeting(
+            meeting = _meeting(
                 cur, match[1], user_id, owner_only=True, lock=True, editing=True
             )
             if match[2] is None:
