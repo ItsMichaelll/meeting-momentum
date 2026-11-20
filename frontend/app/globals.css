@@ -2956,3 +2956,40 @@ svg {
     font-size: 11px;
   }
 }
+
+/* Reminder email confirmation and status */
+.notification-status {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  margin-top: 18px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #f3f6f9;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.notification-status .button {
+  min-height: 38px;
+  padding: 7px 15px;
+  font-size: 13px;
+}
+.notification-confirmed {
+  border-color: #cfe3d2;
+  background: #edf4ec;
+  color: #2f5537;
+}
+.notification-pending {
+  border-color: #f0dcae;
+  background: #fdf6e6;
+  color: #6b4e12;
+}
+.notification-unsubscribed {
+  border-color: #e8d4d1;
+  background: #fcf5f4;
+  color: #7f3a33;
+}
+.action-item-details .reminder-failed {
+  color: #963d36;
+}

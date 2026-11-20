@@ -13,3 +13,7 @@ output "secrets_endpoint_security_group_id" {
 output "transcribe_endpoint_security_group_id" {
   value = module.security.transcribe_endpoint_security_group_id
 }
+
+output "reminders_endpoint_security_group_id" {
+  value = module.security.reminders_endpoint_security_group_id
+}

@@ -63,3 +63,13 @@ output "schema_initializer_name" {
   description = "One-time schema initializer for a fresh appdb."
   value       = module.lambda.schema_initializer_name
 }
+
+output "reminder_topic_arn" {
+  description = "SNS topic that delivers action-item reminder emails."
+  value       = module.sns.topic_arn
+}
+
+output "reminder_function_name" {
+  description = "Lambda that sends a reminder when its schedule runs."
+  value       = module.lambda.reminder_function_name
+}

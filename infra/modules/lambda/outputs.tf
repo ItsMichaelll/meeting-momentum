@@ -22,3 +22,11 @@ output "function_url" {
 output "invoke_arn" {
   value = aws_lambda_function.this.invoke_arn
 }
+
+output "reminder_function_arn" {
+  value = aws_lambda_function.reminders.arn
+}
+
+output "reminder_function_name" {
+  value = aws_lambda_function.reminders.function_name
+}

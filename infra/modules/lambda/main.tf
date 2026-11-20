@@ -51,6 +51,44 @@ resource "aws_iam_role_policy" "media" {
   policy = data.aws_iam_policy_document.media.json
 }
 
+# The API subscribes notification emails and creates or removes one schedule
+# per reminder; the sender checks a subscription and publishes the reminder.
+data "aws_iam_policy_document" "reminders" {
+  statement {
+    actions = [
+      "sns:Subscribe",
+      "sns:Unsubscribe",
+      "sns:GetSubscriptionAttributes",
+      "sns:Publish",
+    ]
+    # The topic, and the subscriptions under it.
+    resources = [var.reminder_topic_arn, "${var.reminder_topic_arn}:*"]
+  }
+
+  statement {
+    actions   = ["scheduler:CreateSchedule", "scheduler:DeleteSchedule"]
+    resources = [var.reminder_schedule_arn_pattern]
+  }
+
+  statement {
+    # Lets new schedules use the role that may only invoke the sender.
+    actions   = ["iam:PassRole"]
+    resources = [var.reminder_scheduler_role_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["scheduler.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "reminders" {
+  name   = "action-item-reminders"
+  role   = var.execution_role_name
+  policy = data.aws_iam_policy_document.reminders.json
+}
+
 data "archive_file" "lambda_zip" {
   # Run backend/build_lambda.py before Terraform to include Linux dependencies.
   type        = "zip"
@@ -82,10 +120,52 @@ resource "aws_lambda_function" "this" {
       MEDIA_BUCKET          = var.media_bucket_name
       TRANSCRIPT_BUCKET     = var.transcript_bucket_name
       TRANSCRIBE_VOCABULARY = var.transcribe_vocabulary_name
+
+      REMINDER_TOPIC_ARN          = var.reminder_topic_arn
+      REMINDER_SCHEDULE_GROUP     = var.reminder_schedule_group
+      REMINDER_SCHEDULER_ROLE_ARN = var.reminder_scheduler_role_arn
+      REMINDER_FUNCTION_ARN       = aws_lambda_function.reminders.arn
+      REMINDER_LEAD_MINUTES       = tostring(var.reminder_lead_minutes)
     }
   }
 
-  depends_on = [aws_iam_role_policy.read_secret, aws_iam_role_policy.media]
+  depends_on = [
+    aws_iam_role_policy.read_secret,
+    aws_iam_role_policy.media,
+    aws_iam_role_policy.reminders,
+  ]
+}
+
+# Invoked by a reminder's one-time EventBridge Scheduler schedule. Re-checks
+# the action item and recipient, then publishes the reminder to SNS.
+resource "aws_lambda_function" "reminders" {
+  filename         = data.archive_file.lambda_zip.output_path
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  function_name    = "momentum_reminders"
+  role             = var.execution_role_arn
+  handler          = "Reminders.lambda_handler"
+  runtime          = var.runtime
+  architectures    = ["x86_64"]
+  memory_size      = var.memory_size
+  timeout          = 30
+
+  vpc_config {
+    subnet_ids         = var.private_subnet_ids
+    security_group_ids = [aws_security_group.lambda.id]
+  }
+
+  environment {
+    variables = {
+      DB_HOST            = var.db_host
+      DB_PORT            = tostring(var.db_port)
+      DB_NAME            = var.db_name
+      DB_SECRET_ARN      = var.db_secret_arn
+      REMINDER_TOPIC_ARN = var.reminder_topic_arn
+      SITE_URL           = var.site_url
+    }
+  }
+
+  depends_on = [aws_iam_role_policy.read_secret, aws_iam_role_policy.reminders]
 }
 
 # Saves each finished or failed Transcribe job. Jobs run for minutes, so no

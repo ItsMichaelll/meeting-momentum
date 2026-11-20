@@ -5,3 +5,7 @@ output "secrets_endpoint_security_group_id" {
 output "transcribe_endpoint_security_group_id" {
   value = aws_security_group.transcribe_endpoint.id
 }
+
+output "reminders_endpoint_security_group_id" {
+  value = aws_security_group.reminders_endpoint.id
+}

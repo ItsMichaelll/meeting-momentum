@@ -144,6 +144,14 @@ export function ActionItemCard({
             </dd>
           </div>
         )}
+        {item.reminderStatus && (
+          <div>
+            <dt>Email reminder</dt>
+            <dd className={`reminder-${item.reminderStatus}`}>
+              <ReminderStatusText item={item} />
+            </dd>
+          </div>
+        )}
       </dl>
       {item.progressNotes && !updating && (
         <div className="action-item-notes">
@@ -262,6 +270,49 @@ export function ActionItemCard({
       )}
     </article>
   );
+}
+
+// "Sent" means the email service accepted the reminder; whether it was
+// delivered or read isn't known.
+function ReminderStatusText({ item }: { item: ActionItem }) {
+  switch (item.reminderStatus) {
+    case "scheduled":
+    case "pending":
+      return item.reminderScheduledFor ? (
+        <>
+          Scheduled for{" "}
+          <time dateTime={item.reminderScheduledFor}>
+            {dateTime(item.reminderScheduledFor)}
+          </time>
+        </>
+      ) : (
+        <>Scheduled</>
+      );
+    case "sent":
+      return (
+        <>
+          Sent to the email service
+          {item.reminderSentAt && (
+            <small>
+              <time dateTime={item.reminderSentAt}>
+                {dateTime(item.reminderSentAt)}
+              </time>
+            </small>
+          )}
+        </>
+      );
+    case "failed":
+      return <>{item.reminderError ?? "Not sent."}</>;
+    case "cancelled":
+      return (
+        <>
+          Cancelled
+          {item.reminderError && <small>{item.reminderError}</small>}
+        </>
+      );
+    default:
+      return null;
+  }
 }
 
 function ProgressForm({

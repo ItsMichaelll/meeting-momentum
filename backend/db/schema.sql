@@ -11,6 +11,9 @@ CREATE TABLE users (
     user_type text NOT NULL DEFAULT 'team_member' CHECK (user_type IN ('meeting_owner', 'team_member')),
     notification_email text,
     notifications_enabled boolean NOT NULL DEFAULT FALSE,
+    -- This user's SNS email subscription. Its filter policy matches only
+    -- messages addressed to this user's id.
+    sns_subscription_arn text,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     CHECK (notification_email IS NULL OR btrim(notification_email) <> ''),
@@ -141,6 +144,7 @@ CREATE TABLE action_items (
     CHECK (completed_at IS NULL OR completed_at >= created_at)
 );
 -- Tracks intended delivery and its AWS schedule; it does not send notifications.
+-- 'sent' means SNS accepted the message for delivery, never that it was read.
 CREATE TABLE reminders (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid (),
     action_item_id uuid NOT NULL REFERENCES action_items (id) ON DELETE RESTRICT,

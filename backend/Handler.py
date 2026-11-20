@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import boto3
@@ -18,6 +18,8 @@ from psycopg2.extras import RealDictCursor
 _conn = None
 _s3_client = None
 _transcribe_client = None
+_sns_client = None
+_scheduler_client = None
 logger = logging.getLogger(__name__)
 
 # Amazon Transcribe accepts media files up to 2 GB.
@@ -32,6 +34,16 @@ MAX_DECISION_CHARS = 2000
 TRANSCRIPTION_START_GRACE = "1 minute"
 START_FAILED_MESSAGE = "Transcription couldn't start. Please try again."
 DELETING_MESSAGE = "This meeting is being deleted and can't be changed."
+# Reminders go out REMINDER_LEAD_MINUTES before an item is due (24 hours by
+# default). An item due sooner than that is reminded this long after it's saved.
+REMINDER_SOON = timedelta(minutes=1)
+REMINDER_ENV = (
+    "REMINDER_TOPIC_ARN",
+    "REMINDER_SCHEDULE_GROUP",
+    "REMINDER_SCHEDULER_ROLE_ARN",
+    "REMINDER_FUNCTION_ARN",
+)
+REMINDERS_UNAVAILABLE = "We couldn't update email reminders right now. Please try again."
 
 
 def _transcribe():
@@ -61,6 +73,49 @@ def _s3():
             config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
         )
     return _s3_client
+
+
+# Both are reached through private VPC endpoints. Short timeouts keep a slow
+# call from using up the API's 10-second limit.
+def _sns():
+    global _sns_client
+    if _sns_client is None:
+        _sns_client = boto3.client(
+            "sns",
+            config=Config(
+                connect_timeout=2, read_timeout=3, retries={"max_attempts": 2}
+            ),
+        )
+    return _sns_client
+
+
+def _scheduler():
+    global _scheduler_client
+    if _scheduler_client is None:
+        _scheduler_client = boto3.client(
+            "scheduler",
+            config=Config(
+                connect_timeout=2, read_timeout=3, retries={"max_attempts": 2}
+            ),
+        )
+    return _scheduler_client
+
+
+def _error_code(error):
+    if isinstance(error, ClientError):
+        return error.response.get("Error", {}).get("Code") or "ClientError"
+    return type(error).__name__
+
+
+def _reminder_lead():
+    return timedelta(minutes=int(os.environ.get("REMINDER_LEAD_MINUTES", "1440")))
+
+
+def _whole_second(moment):
+    """Round up to a whole second; schedules have one-second precision."""
+    if moment.microsecond:
+        moment += timedelta(seconds=1)
+    return moment.replace(microsecond=0)
 
 
 def _get_conn():
@@ -146,10 +201,18 @@ ACTION_DETAIL_SELECT = f'''SELECT {ACTION_COLUMNS}, m.title AS "meetingTitle",
         (a.assignee_id = %(user)s) AS "assignedToMe",
         (a.assignee_id = %(user)s AND a.status <> 'cancelled'
             AND m.deletion_started_at IS NULL) AS "canUpdateProgress",
-        (m.owner_id = %(user)s AND m.deletion_started_at IS NULL) AS "canManage"
+        (m.owner_id = %(user)s AND m.deletion_started_at IS NULL) AS "canManage",
+        reminder.status AS "reminderStatus",
+        reminder.scheduled_for AS "reminderScheduledFor",
+        reminder.sent_at AS "reminderSentAt", reminder.error_message AS "reminderError"
     FROM action_items a JOIN meetings m ON m.id = a.meeting_id
     JOIN users assignee ON assignee.id = a.assignee_id
-    JOIN users creator ON creator.id = a.created_by'''
+    JOIN users creator ON creator.id = a.created_by
+    -- The newest reminder, shown only to its own recipient.
+    LEFT JOIN LATERAL (SELECT r.status, r.scheduled_for, r.sent_at, r.error_message
+        FROM reminders r WHERE r.action_item_id = a.id
+            AND r.recipient_id = %(user)s AND a.assignee_id = %(user)s
+        ORDER BY r.updated_at DESC, r.id DESC LIMIT 1) reminder ON TRUE'''
 MAX_ACTION_CHARS = 2000
 PROGRESS_STATUSES = ("open", "in_progress", "completed")
 RECORDING_COLUMNS = '''f.id, f.original_name AS "fileName", f.size_bytes AS "sizeBytes",
@@ -253,11 +316,255 @@ def _update_profile(cur, event, profile):
     if enabled and not email:
         raise ApiError(400, "Add a notification email before enabling reminders.")
     cur.execute(
-        f"""UPDATE users SET notification_email = %s, notifications_enabled = %s
-            WHERE id = %s RETURNING {PROFILE_COLUMNS}""",
-        (email, enabled, profile["id"]),
+        "SELECT sns_subscription_arn FROM users WHERE id = %s FOR UPDATE",
+        (profile["id"],),
     )
-    return response(200, {"profile": dict(cur.fetchone())})
+    arn = cur.fetchone()["sns_subscription_arn"]
+    # An old address must stop receiving this user's reminders before a new
+    # one is subscribed.
+    if arn and (not enabled or email != profile["notificationEmail"]):
+        _unsubscribe(arn)
+        arn = None
+    # Subscribing again while confirmation is pending resends the email.
+    if enabled and _subscription_status(arn) != "confirmed":
+        arn = _subscribe(profile["id"], email)
+    cur.execute(
+        f"""UPDATE users SET notification_email = %s, notifications_enabled = %s,
+                sns_subscription_arn = %s
+            WHERE id = %s RETURNING {PROFILE_COLUMNS}""",
+        (email, enabled, arn, profile["id"]),
+    )
+    updated = dict(cur.fetchone())
+    if enabled != profile["notificationsEnabled"]:
+        # Opting in schedules reminders for open work; opting out cancels them.
+        cur.execute(
+            """SELECT id FROM action_items WHERE assignee_id = %s
+                AND status IN ('open', 'in_progress') ORDER BY id""",
+            (profile["id"],),
+        )
+        for item in cur.fetchall():
+            _sync_reminder(cur, item["id"])
+    return _profile_response(updated, arn)
+
+
+def _subscription_status(arn):
+    """Whether SNS will deliver to this subscription: pending, confirmed,
+    unsubscribed (removed, expired or never created) or unknown."""
+    if not arn:
+        return "unsubscribed"
+    try:
+        attributes = _sns().get_subscription_attributes(SubscriptionArn=arn)[
+            "Attributes"
+        ]
+    except ClientError as error:
+        if _error_code(error) == "NotFound":
+            return "unsubscribed"
+        logger.warning("Subscription status check failed (%s)", _error_code(error))
+        return "unknown"
+    except BotoCoreError as error:
+        logger.warning("Subscription status check failed (%s)", _error_code(error))
+        return "unknown"
+    return "pending" if attributes.get("PendingConfirmation") == "true" else "confirmed"
+
+
+def _subscribe(user_id, email):
+    if not os.environ.get("REMINDER_TOPIC_ARN"):
+        raise ApiError(503, "Email reminders aren't set up in this environment.")
+    try:
+        # The filter policy is what keeps reminders from reaching anyone else:
+        # SNS delivers only messages whose recipientId is this user's id.
+        return _sns().subscribe(
+            TopicArn=os.environ["REMINDER_TOPIC_ARN"],
+            Protocol="email",
+            Endpoint=email,
+            ReturnSubscriptionArn=True,
+            Attributes={
+                "FilterPolicy": json.dumps({"recipientId": [str(user_id)]}),
+                "FilterPolicyScope": "MessageAttributes",
+            },
+        )["SubscriptionArn"]
+    except ClientError as error:
+        logger.warning("Reminder subscription failed (%s)", _error_code(error))
+        if _error_code(error) == "InvalidParameter":
+            # SNS allows one subscription per address, so two accounts
+            # can't share one.
+            raise ApiError(
+                400,
+                "That address can't receive reminders for this account. If "
+                "another account already uses it, choose a different address.",
+            ) from None
+        raise ApiError(503, REMINDERS_UNAVAILABLE) from None
+    except BotoCoreError as error:
+        logger.warning("Reminder subscription failed (%s)", _error_code(error))
+        raise ApiError(503, REMINDERS_UNAVAILABLE) from None
+
+
+def _unsubscribe(arn):
+    try:
+        _sns().unsubscribe(SubscriptionArn=arn)
+    except ClientError as error:
+        if _error_code(error) == "NotFound":
+            return
+        # SNS may refuse to remove a subscription that was never confirmed;
+        # it can't receive anything in that state, so it's safe to leave.
+        if _subscription_status(arn) in ("pending", "unsubscribed"):
+            return
+        logger.warning("Reminder unsubscribe failed (%s)", _error_code(error))
+        raise ApiError(503, REMINDERS_UNAVAILABLE) from None
+    except BotoCoreError as error:
+        logger.warning("Reminder unsubscribe failed (%s)", _error_code(error))
+        raise ApiError(503, REMINDERS_UNAVAILABLE) from None
+
+
+def _profile_response(profile, arn):
+    profile = dict(profile)
+    profile["notificationStatus"] = (
+        _subscription_status(arn) if profile["notificationsEnabled"] else "off"
+    )
+    profile["reminderLeadMinutes"] = int(_reminder_lead().total_seconds() // 60)
+    return response(200, {"profile": profile})
+
+
+def _reminders_configured():
+    return all(os.environ.get(name) for name in REMINDER_ENV)
+
+
+def _cancel_reminder(cur, reminder, reason):
+    note = reason
+    if reminder["scheduler_name"]:
+        try:
+            _scheduler().delete_schedule(
+                Name=reminder["scheduler_name"],
+                GroupName=os.environ["REMINDER_SCHEDULE_GROUP"],
+            )
+        except (ClientError, BotoCoreError, KeyError) as error:
+            # Already run or removed. Otherwise the sender re-checks the
+            # reminder when the schedule fires and skips a cancelled one.
+            if _error_code(error) != "ResourceNotFoundException":
+                logger.warning("Reminder schedule removal failed (%s)", _error_code(error))
+                note += " Its schedule will be skipped when it runs."
+    cur.execute(
+        "UPDATE reminders SET status = 'cancelled', error_message = %s WHERE id = %s",
+        (note, reminder["id"]),
+    )
+
+
+def _schedule_reminder(cur, reminder_id, when):
+    if not _reminders_configured():
+        cur.execute(
+            """UPDATE reminders SET status = 'failed', error_message = %s
+                WHERE id = %s""",
+            ("Email reminders aren't set up in this environment.", reminder_id),
+        )
+        return
+    name = f"mm-reminder-{uuid4().hex}"
+    try:
+        # One-time, UTC schedule that deletes itself after it runs.
+        _scheduler().create_schedule(
+            Name=name,
+            GroupName=os.environ["REMINDER_SCHEDULE_GROUP"],
+            ScheduleExpression=f"at({when.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%S})",
+            ScheduleExpressionTimezone="UTC",
+            FlexibleTimeWindow={"Mode": "OFF"},
+            ActionAfterCompletion="DELETE",
+            Target={
+                "Arn": os.environ["REMINDER_FUNCTION_ARN"],
+                "RoleArn": os.environ["REMINDER_SCHEDULER_ROLE_ARN"],
+                "Input": json.dumps({"reminderId": str(reminder_id)}),
+                "RetryPolicy": {
+                    "MaximumRetryAttempts": 3,
+                    "MaximumEventAgeInSeconds": 3600,
+                },
+            },
+        )
+    except (ClientError, BotoCoreError) as error:
+        logger.warning("Reminder scheduling failed (%s)", _error_code(error))
+        cur.execute(
+            """UPDATE reminders SET status = 'failed', error_message = %s
+                WHERE id = %s""",
+            (
+                f"The reminder couldn't be scheduled ({_error_code(error)}).",
+                reminder_id,
+            ),
+        )
+        return
+    cur.execute(
+        """UPDATE reminders SET status = 'scheduled', scheduler_name = %s,
+            error_message = NULL WHERE id = %s""",
+        (name, reminder_id),
+    )
+
+
+def _sync_reminder(cur, item_id):
+    """Make an action item's reminder match its current assignee, due time,
+    status and the assignee's preferences. Call after any of those change.
+
+    A reminder is due REMINDER_LEAD_MINUTES before the item (UTC), or
+    REMINDER_SOON after saving when that time has already passed.
+    """
+    cur.execute(
+        """SELECT a.id, a.status, a.due_at, a.assignee_id, u.notifications_enabled,
+                (m.deletion_started_at IS NOT NULL) AS deleting, now() AS now
+            FROM action_items a JOIN users u ON u.id = a.assignee_id
+            JOIN meetings m ON m.id = a.meeting_id WHERE a.id = %s""",
+        (item_id,),
+    )
+    item = cur.fetchone()
+    ideal = _whole_second(item["due_at"] - _reminder_lead())
+    soonest = _whole_second(item["now"] + REMINDER_SOON)
+    wanted, reason = None, None
+    if item["status"] not in ("open", "in_progress"):
+        reason = "The action item was completed or cancelled."
+    elif not item["notifications_enabled"]:
+        reason = "Reminders were turned off."
+    elif item["deleting"]:
+        reason = "The meeting is being deleted."
+    elif ideal >= soonest:
+        wanted = ideal
+    elif item["due_at"] > soonest:
+        wanted = soonest
+    else:
+        reason = "The due time has passed."
+    cur.execute(
+        """SELECT id, recipient_id, scheduled_for, scheduler_name FROM reminders
+            WHERE action_item_id = %s AND status IN ('pending', 'scheduled')
+            ORDER BY created_at, id FOR UPDATE""",
+        (item_id,),
+    )
+    kept = False
+    for reminder in cur.fetchall():
+        # Still for the right person, and still before the (maybe new) due time.
+        if (
+            wanted
+            and not kept
+            and reminder["recipient_id"] == item["assignee_id"]
+            and ideal <= reminder["scheduled_for"] < item["due_at"]
+        ):
+            kept = True
+            continue
+        _cancel_reminder(
+            cur,
+            reminder,
+            "The action item was reassigned."
+            if reminder["recipient_id"] != item["assignee_id"]
+            else reason or "The due date changed.",
+        )
+    if not wanted or kept:
+        return
+    # A cancelled or failed reminder for this exact time is retried; one
+    # already sent for it is not sent twice.
+    cur.execute(
+        """INSERT INTO reminders (action_item_id, recipient_id, scheduled_for)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (action_item_id, recipient_id, scheduled_for) DO UPDATE
+                SET status = 'pending', scheduler_name = NULL, error_message = NULL
+                WHERE reminders.status IN ('cancelled', 'failed')
+            RETURNING id""",
+        (item_id, item["assignee_id"], wanted),
+    )
+    created = cur.fetchone()
+    if created:
+        _schedule_reminder(cur, created["id"], wanted)
 
 
 def _participant_ids(cur, value, owner_id):
@@ -815,9 +1122,10 @@ def _create_action(cur, event, meeting, user_id):
     due = _timestamp(data.get("dueAt"), "due date")
     cur.execute(
         """INSERT INTO action_items (meeting_id, created_by, assignee_id, description, due_at)
-            VALUES (%s, %s, %s, %s, %s)""",
+            VALUES (%s, %s, %s, %s, %s) RETURNING id""",
         (meeting["id"], user_id, assignee_id, description, due),
     )
+    _sync_reminder(cur, cur.fetchone()["id"])
     details = _meeting_details(cur, meeting, user_id)
     details["statusCode"] = 201
     return details
@@ -894,6 +1202,10 @@ def _update_action(cur, event, item_id, profile):
             WHERE id=%s""",
         (status, notes, description, assignee_id, due, status, item["id"]),
     )
+    # Completing, cancelling, reassigning or moving the due date changes the
+    # reminder; progress notes and description edits don't.
+    if {"status", "assigneeId", "dueAt"} & set(data):
+        _sync_reminder(cur, item["id"])
     return response(200, {"actionItem": _action_item(cur, item["id"], user_id)})
 
 
@@ -902,14 +1214,15 @@ def _delete_meeting(cur, meeting):
 
     S3 deletions can't be rolled back, so the meeting is first marked as
     deleting (read-only) and committed. Every stored file is then removed from
-    S3, and only after that succeeds are the database records removed. If
-    storage fails partway, every record is kept and calling DELETE again
-    resumes; S3 treats deleting an already-removed object as success.
+    S3 and its reminder schedules are removed, and only after that succeeds are
+    the database records removed. If cleanup fails partway, every record is
+    kept and calling DELETE again resumes; removing an already-removed object
+    or schedule counts as success.
     """
     meeting_id = meeting["id"]
     # External resources need their own cleanup before their database links vanish.
-    # Recordings and finished transcripts are removed below. A running job would
-    # write its output after the meeting is gone, and schedules need their own cleanup.
+    # Recordings, finished transcripts and reminder schedules are removed below.
+    # A running job would write its output after the meeting is gone.
     cur.execute(
         f"""SELECT {UNFINISHED_ATTEMPT_COLUMNS} FROM ai_results
             WHERE meeting_id = %s AND kind = 'transcript'
@@ -922,17 +1235,6 @@ def _delete_meeting(cur, meeting):
             raise ApiError(
                 409, "Wait for transcription to finish before deleting this meeting."
             )
-    cur.execute(
-        """SELECT EXISTS(SELECT 1 FROM reminders r JOIN action_items a
-            ON a.id = r.action_item_id WHERE a.meeting_id = %s
-            AND r.scheduler_name IS NOT NULL) AS scheduled""",
-        (meeting_id,),
-    )
-    linked = cur.fetchone()
-    if linked["scheduled"]:
-        raise ApiError(
-            409, "Remove scheduled reminders before deleting this meeting."
-        )
     cur.execute(
         """UPDATE meetings SET deletion_started_at = COALESCE(deletion_started_at, now())
             WHERE id = %s""",
@@ -951,7 +1253,32 @@ def _delete_meeting(cur, meeting):
         ORDER BY s3_bucket, s3_key""",
         (meeting_id, meeting_id),
     )
-    for stored in cur.fetchall():
+    stored_files = cur.fetchall()
+    # Pending reminder schedules would otherwise fire after their rows are gone.
+    cur.execute(
+        """SELECT r.scheduler_name FROM reminders r
+            JOIN action_items a ON a.id = r.action_item_id
+            WHERE a.meeting_id = %s AND r.status = 'scheduled'
+            ORDER BY r.scheduler_name""",
+        (meeting_id,),
+    )
+    for reminder in cur.fetchall():
+        try:
+            _scheduler().delete_schedule(
+                Name=reminder["scheduler_name"],
+                GroupName=os.environ["REMINDER_SCHEDULE_GROUP"],
+            )
+        except (ClientError, BotoCoreError, KeyError) as error:
+            # Already run or removed, so retries are safe.
+            if _error_code(error) == "ResourceNotFoundException":
+                continue
+            logger.warning("Reminder schedule cleanup failed (%s)", _error_code(error))
+            raise ApiError(
+                503,
+                "Some reminders couldn't be cancelled yet. The meeting is marked as "
+                "deleting; try deleting it again.",
+            ) from None
+    for stored in stored_files:
         try:
             # Succeeds when the object is already gone, so retries are safe.
             _s3().delete_object(Bucket=stored["s3_bucket"], Key=stored["s3_key"])
@@ -1021,7 +1348,10 @@ def _dispatch(cur, event, method, path, profile):
     user_id = profile["id"]
     if path == "/profile":
         if method == "GET":
-            return response(200, {"profile": profile})
+            cur.execute(
+                "SELECT sns_subscription_arn FROM users WHERE id = %s", (user_id,)
+            )
+            return _profile_response(profile, cur.fetchone()["sns_subscription_arn"])
         if method == "PATCH":
             return _update_profile(cur, event, profile)
     elif path == "/users" and method == "GET":

@@ -28,6 +28,17 @@ module "transcribe" {
   ]
 }
 
+module "sns" {
+  source = "./modules/sns"
+  name   = "${var.project_name}-${var.environment}-reminders"
+}
+
+module "reminder_scheduler" {
+  source              = "./modules/event-bridge-scheduler"
+  name                = "${var.project_name}-${var.environment}-reminders"
+  target_function_arn = module.lambda.reminder_function_arn
+}
+
 module "api_gateway" {
   source               = "./modules/api-gateway"
   rest_api_name        = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
@@ -71,6 +82,13 @@ module "lambda" {
   transcript_bucket_name     = module.transcribe.transcribe_bucket_id
   transcript_bucket_arn      = module.transcribe.transcribe_bucket_arn
   transcribe_vocabulary_name = module.transcribe.vocabulary_name
+
+  reminder_topic_arn            = module.sns.topic_arn
+  reminder_schedule_group       = module.reminder_scheduler.group_name
+  reminder_schedule_arn_pattern = module.reminder_scheduler.schedule_arn_pattern
+  reminder_scheduler_role_arn   = module.reminder_scheduler.role_arn
+  reminder_lead_minutes         = var.reminder_lead_minutes
+  site_url                      = module.s3_frontend.website_url
 }
 
 resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {
@@ -83,6 +101,14 @@ resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {
 
 resource "aws_vpc_security_group_ingress_rule" "transcribe_from_lambda" {
   security_group_id            = module.network.transcribe_endpoint_security_group_id
+  referenced_security_group_id = module.lambda.security_group_id
+  from_port                    = 443
+  to_port                      = 443
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "reminders_from_lambda" {
+  security_group_id            = module.network.reminders_endpoint_security_group_id
   referenced_security_group_id = module.lambda.security_group_id
   from_port                    = 443
   to_port                      = 443

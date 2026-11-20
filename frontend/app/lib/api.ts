@@ -11,7 +11,15 @@ export type Profile = {
   userType: "meeting_owner" | "team_member";
   notificationEmail: string | null;
   notificationsEnabled: boolean;
+  // Whether SNS will deliver to the notification email. "pending" until the
+  // user confirms the subscription email AWS sends them. Absent when the
+  // deployed API predates reminders.
+  notificationStatus?: NotificationStatus;
+  // How long before an item is due its reminder is sent.
+  reminderLeadMinutes?: number;
 };
+export type NotificationStatus =
+  "off" | "pending" | "confirmed" | "unsubscribed" | "unknown";
 
 async function fetchService(url: string | URL, options: RequestInit) {
   try {
@@ -176,7 +184,15 @@ export type ActionItem = {
   // reassigns or cancels.
   canUpdateProgress: boolean;
   canManage: boolean;
+  // The newest reminder, shown to the assignee only (null for others).
+  // "sent" means the email service accepted it, not that it was read.
+  reminderStatus?: ReminderStatus | null;
+  reminderScheduledFor?: string | null;
+  reminderSentAt?: string | null;
+  reminderError?: string | null;
 };
+export type ReminderStatus =
+  "pending" | "scheduled" | "sent" | "failed" | "cancelled";
 export type ActionItemInput = {
   description: string;
   assigneeId: string;
