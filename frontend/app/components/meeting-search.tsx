@@ -3,9 +3,8 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { searchMeetings, type SearchResult } from "../lib/api";
+import { meetingUrl } from "../lib/meeting-links";
 
-// Adjust if your detail page lives at a different route.
-const detailsHref = (id: string) => `/meetings/details/?id=${encodeURIComponent(id)}`;
 const matchLabel = {
   meeting: "Meeting title",
   decision: "Decision",
@@ -118,7 +117,7 @@ export function MeetingSearch() {
             <ul className="meeting-record-list meeting-search-results">
               {state.results.map((result) => (
                 <li key={`${result.matchType}-${result.itemId ?? result.meetingId}`}>
-                  <Link href={detailsHref(result.meetingId)}>
+                  <Link href={meetingUrl(result.meetingId)}>
                     <span className="meeting-status">
                       {matchLabel[result.matchType]}
                     </span>

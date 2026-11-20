@@ -14,6 +14,7 @@ import { Icon } from "./icons";
 import { AuthGate } from "./auth-gate";
 import { MeetingForm } from "./meeting-form";
 import { MeetingDialog } from "./meeting-dialog";
+import { MeetingSearch } from "./meeting-search";
 import { SuccessNotice } from "./success-notice";
 import { useStartUpload } from "./upload-provider";
 
@@ -128,6 +129,7 @@ export function MeetingsContent() {
             <span aria-hidden="true">+</span> New meeting
           </button>
         </div>
+        <MeetingSearch />
         {created && (
           <SuccessNotice
             className="meeting-confirmation"
