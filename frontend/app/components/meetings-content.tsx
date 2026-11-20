@@ -15,6 +15,14 @@ import { AuthGate } from "./auth-gate";
 import { MeetingForm } from "./meeting-form";
 import { MeetingDialog } from "./meeting-dialog";
 import { SuccessNotice } from "./success-notice";
+import { MeetingCalendar, type CalendarView } from "./meeting-calendar";
+
+type MeetingsView = "list" | CalendarView;
+const VIEWS: { value: MeetingsView; label: string }[] = [
+  { value: "list", label: "List" },
+  { value: "week", label: "Week" },
+  { value: "month", label: "Month" },
+];
 import { useStartUpload } from "./upload-provider";
 
 export function meetingUrl(id: string) {
@@ -88,6 +96,7 @@ export function MeetingsContent() {
   const [creating, setCreating] = useState(false);
   const [pending, setPending] = useState(false);
   const [created, setCreated] = useState<MeetingSummary | null>(null);
+  const [view, setView] = useState<MeetingsView>("list");
   const [uploadStarted, setUploadStarted] = useState(false);
   const startUpload = useStartUpload();
   const prepare = useCallback(async (signal: AbortSignal) => {
@@ -148,8 +157,26 @@ export function MeetingsContent() {
           <div className="meetings-list-heading">
             <h2 id="meeting-list-title">Your meetings</h2>
             <span className="meeting-count">{meetings.length}</span>
+            <div className="view-toggle" role="group" aria-label="Meeting view">
+              {VIEWS.map((option) => (
+                <button
+                  type="button"
+                  key={option.value}
+                  aria-pressed={view === option.value}
+                  onClick={() => setView(option.value)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
           </div>
-          {meetings.length === 0 ? (
+          {view !== "list" ? (
+            <MeetingCalendar
+              meetings={meetings}
+              view={view}
+              onViewChange={setView}
+            />
+          ) : meetings.length === 0 ? (
             <div className="meetings-placeholder">
               <span className="meeting-empty-icon">
                 <Icon name="calendar" size={28} />
