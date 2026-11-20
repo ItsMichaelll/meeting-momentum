@@ -502,17 +502,21 @@ function DraftReview({
   const addedItem = draft.actionItemId
     ? meeting.actionItems.find((item) => item.id === draft.actionItemId)
     : undefined;
-  const assignee =
+  const savedAssignee =
     addedItem?.assigneeName ??
-    meeting.participants.find((p) => p.id === draft.assigneeId)?.displayName ??
-    draft.suggestedOwner;
+    meeting.participants.find((person) => person.id === draft.assigneeId)
+      ?.displayName;
   const dueAt = addedItem?.dueAt ?? draft.dueAt;
+  const suggestedOwner =
+    !savedAssignee && !addedItem ? draft.suggestedOwner : null;
+  const suggestedDue = !dueAt && !addedItem ? draft.suggestedDue : null;
+  const assignee = savedAssignee ?? suggestedOwner;
   const deadline = dueAt
     ? new Date(dueAt).toLocaleString(undefined, {
         dateStyle: "medium",
         timeStyle: "short",
       })
-    : draft.suggestedDue;
+    : suggestedDue;
 
   async function setReviewStatus(status: "pending" | "rejected") {
     if (busy.current) return;
@@ -592,20 +596,18 @@ function DraftReview({
                 {assignee && (
                   <span>
                     <Icon name="person" size={15} />
-                    <span className="sr-only">
-                      {addedItem ? "Assigned to" : "Suggested assignee"}:{" "}
-                    </span>
+                    {suggestedOwner ? (
+                      "Suggested assignee: "
+                    ) : (
+                      <span className="sr-only">Assigned to: </span>
+                    )}
                     {assignee}
                   </span>
                 )}
                 {deadline && (
                   <span>
                     <Icon name="calendar" size={15} />
-                    {addedItem ? (
-                      "Due "
-                    ) : (
-                      <span className="sr-only">Suggested deadline: </span>
-                    )}
+                    {suggestedDue ? "Suggested due date: " : "Due "}
                     {deadline}
                   </span>
                 )}
@@ -694,10 +696,12 @@ function DraftReview({
           pending={pending}
           onClose={closeEditor}
         >
-          {!addedItem && (draft.suggestedOwner || draft.suggestedDue) && (
+          {(suggestedOwner || suggestedDue) && (
             <p className="recap-assignment-hint">
-              Transcript suggestion ·{" "}
-              {[draft.suggestedOwner, draft.suggestedDue]
+              {[
+                suggestedOwner && `Suggested assignee: ${suggestedOwner}`,
+                suggestedDue && `Suggested due date: ${suggestedDue}`,
+              ]
                 .filter(Boolean)
                 .join(" · ")}
             </p>
