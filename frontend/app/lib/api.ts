@@ -46,7 +46,9 @@ async function request(path: string, options: RequestInit = {}) {
   // apiUrl is the existing Terraform /meetings output. Sibling routes share
   // its API Gateway stage, so existing environments need no new frontend value.
   const url = new URL(apiUrl);
-  url.pathname = url.pathname.replace(/\/meetings\/?$/, "") + path;
+  const [pathname, query] = path.split("?");
+  url.pathname = url.pathname.replace(/\/meetings\/?$/, "") + pathname;
+  url.search = query ? `?${query}` : "";
   const response = await fetchService(url, {
     ...options,
     cache: "no-store",
@@ -364,4 +366,19 @@ export function updateActionItem(
     method: "PATCH",
     body: JSON.stringify(changes),
   });
+}
+export type SearchResult = {
+  meetingId: string;
+  title: string;
+  startsAt: string;
+  matchType: "meeting" | "decision" | "action_item";
+  text: string;
+  itemId: string | null;
+};
+
+export function searchMeetings(
+  query: string,
+  signal?: AbortSignal,
+): Promise<{ results: SearchResult[]; truncated: boolean }> {
+  return request(`/search?q=${encodeURIComponent(query)}`, { signal });
 }
