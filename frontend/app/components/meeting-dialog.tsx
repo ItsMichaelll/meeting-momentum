@@ -7,6 +7,7 @@ export function MeetingDialog({
   title,
   pending,
   onClose,
+  closeLabel = `Close ${title.toLowerCase()}`,
   children,
   focusFirstField = false,
   compact = false,
@@ -14,6 +15,7 @@ export function MeetingDialog({
   title: string;
   pending: boolean;
   onClose: () => void;
+  closeLabel?: string;
   children: ReactNode;
   focusFirstField?: boolean;
   compact?: boolean;
@@ -43,11 +45,7 @@ export function MeetingDialog({
     >
       <div className="meeting-dialog-heading">
         <h2 id="meeting-dialog-title">{title}</h2>
-        <CloseButton
-          label={`Close ${title.toLowerCase()}`}
-          disabled={pending}
-          onClick={onClose}
-        />
+        <CloseButton label={closeLabel} disabled={pending} onClick={onClose} />
       </div>
       {children}
     </dialog>
