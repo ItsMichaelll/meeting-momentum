@@ -18,8 +18,6 @@ locals {
     "${var.rest_api_path}/{meetingId}/recordings/{fileId}"             = ["patch"]
     "${var.rest_api_path}/{meetingId}/recordings/{fileId}/transcripts" = ["post"]
     "${var.rest_api_path}/{meetingId}/transcripts/{transcriptId}"      = ["patch"]
-    "${var.rest_api_path}/{meetingId}/decisions"                       = ["post"]
-    "${var.rest_api_path}/{meetingId}/decisions/{decisionId}"          = ["patch"]
     "/profile"                                                         = ["get", "patch"]
     "/users"                                                           = ["get"]
     "/action-items"                                                    = ["get"]

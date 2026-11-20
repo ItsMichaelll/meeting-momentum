@@ -60,12 +60,6 @@ participants. The owner is included automatically. Select a meeting card to open
 its details; owners can use **Edit meeting** and **Save notes**, while participants
 see a read-only view. Existing decisions and action items appear on the same page.
 
-## Decisions
-
-Owners can record the decisions made in a meeting under **Decisions** on its details page. Enter the decision and select **Add decision**, or select **Edit** beside a decision to change its text. Each decision shows who recorded it and when, plus Edited with the time once it has been changed. A decision can be up to 2000 characters and cannot be empty. Participants see the same list read-only. Decisions are saved with the meeting, so they are still there after a refresh or signing in again, and deleting a meeting also deletes them.
-
-Only the meeting's owner can add or edit decisions; the API enforces this and rejects empty text, so it is not just hidden in the page
-
 ### Recordings
 
 Owners can attach an MP4 recording (up to 2 GB) in two places: the optional
