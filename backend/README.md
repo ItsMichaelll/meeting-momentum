@@ -144,9 +144,20 @@ reviewStatus, reviewedByName, reviewedAt }`, or `null` before one starts.
 - `DELETE /meetings/{meetingId}/participants/{userId}` removes membership.
   The owner cannot be removed. Removing membership does not remove independently
   assigned action items or the assignee's right to update those items.
-- `GET /action-items` → `{ actionItems }`, including `canUpdateProgress`.
-- `PATCH /action-items/{itemId}` accepts `progressNotes` and/or `status`
-  (`open`, `in_progress`, `completed`). Completion time is maintained by the API.
+- `POST /meetings/{meetingId}/action-items` (owner only) accepts
+  `{ description, assigneeId, dueAt }` and returns `201` with full `{ meeting }`
+  details. The assignee must be the owner or a participant of that meeting.
+- `GET /action-items` → `{ actionItems }`: items assigned to you plus every item
+  in meetings you own, ordered by due date. Each item includes `meetingTitle`,
+  `meetingStartsAt`, `assigneeName`, `createdByName`, `createdAt`, `updatedAt`,
+  `completedAt`, and the flags `assignedToMe`, `createdByMe`,
+  `canUpdateProgress` and `canManage`. Meeting details return the same shape.
+- `PATCH /action-items/{itemId}` returns `{ actionItem }`. The assignee may send
+  `progressNotes` and `status` (`open`, `in_progress`, `completed`). The meeting
+  owner may send `description`, `assigneeId` (another participant) and `dueAt`,
+  cancel with `status: "cancelled"`, and restore a cancelled item with
+  `status: "open"`. Only the assignee reports progress, and a cancelled item is
+  read-only for them. Completion time is maintained by the API.
 
 Timestamps must include a timezone, for example `2026-12-01T10:00:00Z`.
 Client-supplied identity, ownership, role and completion-time fields are rejected.

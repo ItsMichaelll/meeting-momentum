@@ -4,19 +4,24 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  createActionItem,
   deleteMeeting,
   fetchMeeting,
   fetchUsers,
   updateMeeting,
+  type ActionItemInput,
   type MeetingDetails,
   type MeetingInput,
   type User,
 } from "../lib/api";
+import { sortForList } from "../lib/action-items";
 import { meetingChanges } from "../lib/meeting-changes";
+import { ActionItemCard } from "./action-item-card";
+import { ActionItemForm } from "./action-item-form";
 import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
-import {MeetingDecisions} from "./meeting-decisions"
+import { MeetingDecisions } from "./meeting-decisions";
 import { MeetingForm } from "./meeting-form";
 import { MeetingRecordings } from "./meeting-recordings";
 import { SuccessNotice } from "./success-notice";
@@ -215,44 +220,7 @@ function MeetingDetailView({
           <MeetingNotes meeting={meeting} onChange={onChange} />
           <MeetingRecordings meeting={meeting} onChange={onChange} />
           <MeetingDecisions meeting={meeting} onChange={onChange} />
-          <section
-            className="meeting-section"
-            aria-labelledby="action-items-heading"
-          >
-            <div className="meeting-section-heading">
-              <h2 id="action-items-heading">Action items</h2>
-              <span className="meeting-count">
-                {meeting.actionItems.length}
-              </span>
-            </div>
-            {meeting.actionItems.length ? (
-              <ul className="meeting-record-list">
-                {meeting.actionItems.map((item) => (
-                  <li key={item.id}>
-                    <div className="meeting-item-heading">
-                      <p className="meeting-text">{item.description}</p>
-                      <span className={`meeting-status status-${item.status}`}>
-                        {statusLabel(item.status)}
-                      </span>
-                    </div>
-                    <p className="meeting-record-meta">
-                      {item.assigneeName} · Due{" "}
-                      <time dateTime={item.dueAt}>{dateTime(item.dueAt)}</time>
-                    </p>
-                    {item.progressNotes && (
-                      <p className="meeting-text meeting-progress">
-                        {item.progressNotes}
-                      </p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="meeting-empty-copy">
-                No action items assigned yet.
-              </p>
-            )}
-          </section>
+          <MeetingActionItems meeting={meeting} onChange={onChange} />
         </div>
         <aside className="meeting-side-column">
           <section
@@ -485,6 +453,92 @@ function MeetingNotes({
         <p className="meeting-text">{meeting.notes}</p>
       ) : (
         <p className="meeting-empty-copy">No notes added yet.</p>
+      )}
+    </section>
+  );
+}
+
+function MeetingActionItems({
+  meeting,
+  onChange,
+}: {
+  meeting: MeetingDetails;
+  onChange: (meeting: MeetingDetails) => void;
+}) {
+  const [now] = useState(() => Date.now());
+  const [creating, setCreating] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState("");
+  const canAdd = meeting.canManage && !meeting.deleting;
+  async function create(input: Partial<ActionItemInput>) {
+    const data = await createActionItem(meeting.id, input as ActionItemInput);
+    onChange(data.meeting);
+    setCreating(false);
+    setNotice("Action item added");
+  }
+  return (
+    <section className="meeting-section" aria-labelledby="action-items-heading">
+      <div className="meeting-section-heading">
+        <h2 id="action-items-heading">Action items</h2>
+        <span className="meeting-count">{meeting.actionItems.length}</span>
+        {canAdd && (
+          <button
+            type="button"
+            className="button button-secondary action-add"
+            onClick={() => {
+              setNotice("");
+              setCreating(true);
+            }}
+          >
+            <span aria-hidden="true">+</span> Add action item
+          </button>
+        )}
+      </div>
+      <p className="notes-saved" role="status" aria-atomic="true">
+        {notice}
+      </p>
+      {meeting.actionItems.length ? (
+        <ul className="meeting-record-list">
+          {sortForList(meeting.actionItems).map((item) => (
+            <li key={item.id}>
+              <ActionItemCard
+                item={item}
+                now={now}
+                people={meeting.participants}
+                onChange={(updated) => {
+                  setNotice("");
+                  onChange({
+                    ...meeting,
+                    actionItems: meeting.actionItems.map((existing) =>
+                      existing.id === updated.id ? updated : existing,
+                    ),
+                  });
+                }}
+              />
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="meeting-empty-copy">
+          {canAdd
+            ? "No action items yet. Add one and assign it to a participant."
+            : "No action items assigned yet."}
+        </p>
+      )}
+      {creating && (
+        <MeetingDialog
+          title="New action item"
+          pending={pending}
+          onClose={() => setCreating(false)}
+        >
+          <ActionItemForm
+            people={meeting.participants}
+            onSave={create}
+            onCancel={() => setCreating(false)}
+            onPendingChange={setPending}
+            submitLabel="Add action item"
+          />
+        </MeetingDialog>
       )}
     </section>
   );
