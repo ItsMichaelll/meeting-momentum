@@ -16,7 +16,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
-from flask import testing
 
 BACKEND = Path(__file__).resolve().parents[1]
 RUN_DATABASE = os.environ.get("MM_RUN_DATABASE_TESTS") == "true"
