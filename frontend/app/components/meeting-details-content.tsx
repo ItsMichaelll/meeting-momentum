@@ -217,7 +217,6 @@ function MeetingDetailView({
           <MeetingDecisions meeting={meeting} onChange={onChange} />
           <section
             className="meeting-section"
-            aria-labelledby="decisions-heading"
           >
             <div className="meeting-section-heading">
               <h2 id="decisions-heading">Decisions</h2>
