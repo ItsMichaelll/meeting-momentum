@@ -53,6 +53,11 @@ module "cognito" {
   name   = "${var.project_name}-${var.environment}-users-${data.aws_caller_identity.current.account_id}"
 }
 
+module "bedrock" {
+  source     = "./modules/bedrock"
+  aws_region = var.aws_region
+}
+
 module "lambda_execution" {
   source = "./modules/lambda-execution"
 }
@@ -89,6 +94,9 @@ module "lambda" {
   reminder_scheduler_role_arn   = module.reminder_scheduler.role_arn
   reminder_lead_minutes         = var.reminder_lead_minutes
   site_url                      = module.s3_frontend.website_url
+
+  bedrock_model_id  = module.bedrock.model_id
+  bedrock_model_arn = module.bedrock.model_arn
 }
 
 resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {
@@ -136,5 +144,13 @@ resource "aws_vpc_security_group_ingress_rule" "db_from_lambda" {
   referenced_security_group_id = module.lambda.security_group_id
   from_port                    = 5432
   to_port                      = 5432
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "ai_from_lambda" {
+  security_group_id            = module.network.ai_endpoint_security_group_id
+  referenced_security_group_id = module.lambda.security_group_id
+  from_port                    = 443
+  to_port                      = 443
   ip_protocol                  = "tcp"
 }

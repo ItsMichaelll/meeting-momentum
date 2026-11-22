@@ -126,6 +126,9 @@ resource "aws_lambda_function" "this" {
       REMINDER_SCHEDULER_ROLE_ARN = var.reminder_scheduler_role_arn
       REMINDER_FUNCTION_ARN       = aws_lambda_function.reminders.arn
       REMINDER_LEAD_MINUTES       = tostring(var.reminder_lead_minutes)
+
+      BEDROCK_MODEL_ID    = var.bedrock_model_id
+      BEDROCK_WORKER_NAME = aws_lambda_function.bedrock_worker.function_name
     }
   }
 
@@ -263,3 +266,69 @@ resource "aws_lambda_function" "initialize_schema" {
   ]
 }
 
+
+# Scope inference to the selected foundation model, never bedrock:*.
+data "aws_iam_policy_document" "bedrock" {
+  statement {
+    actions   = ["bedrock:InvokeModel"]
+    resources = [var.bedrock_model_arn]
+  }
+}
+resource "aws_iam_role_policy" "bedrock" {
+  name   = "meeting-summaries"
+  role   = var.execution_role_name
+  policy = data.aws_iam_policy_document.bedrock.json
+}
+
+resource "aws_cloudwatch_log_group" "bedrock_worker" {
+  name              = "/aws/lambda/momentum_bedrock_summaries"
+  retention_in_days = 7
+}
+
+resource "aws_lambda_function" "bedrock_worker" {
+  filename         = data.archive_file.lambda_zip.output_path
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  function_name    = "momentum_bedrock_summaries"
+  role             = var.execution_role_arn
+  handler          = "BedrockJobs.lambda_handler"
+  runtime          = var.runtime
+  architectures    = ["x86_64"]
+  memory_size      = 256
+  timeout          = 120
+  vpc_config {
+    subnet_ids         = var.private_subnet_ids
+    security_group_ids = [aws_security_group.lambda.id]
+  }
+  environment {
+    variables = {
+      DB_HOST       = var.db_host
+      DB_PORT       = tostring(var.db_port)
+      DB_NAME       = var.db_name
+      DB_SECRET_ARN = var.db_secret_arn
+    }
+  }
+  depends_on = [
+    aws_iam_role_policy.read_secret,
+    aws_iam_role_policy.bedrock,
+    aws_cloudwatch_log_group.bedrock_worker,
+  ]
+}
+
+# Do not automatically repeat a paid inference after an ambiguous failure.
+resource "aws_lambda_function_event_invoke_config" "bedrock_worker" {
+  function_name                = aws_lambda_function.bedrock_worker.function_name
+  maximum_event_age_in_seconds = 60
+  maximum_retry_attempts       = 0
+}
+
+data "aws_iam_policy_document" "dispatch_summary" {
+  statement {
+    actions   = ["lambda:InvokeFunction"]
+    resources = [aws_lambda_function.bedrock_worker.arn]
+  }
+}
+resource "aws_iam_role_policy" "dispatch_summary" {
+  name   = "dispatch-meeting-summary"
+  role   = var.execution_role_name
+  policy = data.aws_iam_policy_document.dispatch_summary.json
+}

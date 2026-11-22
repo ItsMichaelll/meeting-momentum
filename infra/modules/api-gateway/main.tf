@@ -21,10 +21,14 @@ locals {
     "${var.rest_api_path}/{meetingId}/transcripts/{transcriptId}"      = ["patch"]
     "${var.rest_api_path}/{meetingId}/decisions"                       = ["post"]
     "${var.rest_api_path}/{meetingId}/decisions/{decisionId}"          = ["patch"]
+    "${var.rest_api_path}/{meetingId}/summaries"                       = ["post"]
+    "${var.rest_api_path}/{meetingId}/summaries/{summaryId}"           = ["patch"]
+    "${var.rest_api_path}/{meetingId}/action-item-drafts/{draftId}"    = ["patch"]
     "/profile"                                                         = ["get", "patch"]
     "/users"                                                           = ["get"]
     "/action-items"                                                    = ["get"]
     "/action-items/{itemId}"                                           = ["patch"]
+    "/search"                                                          = ["get"]
   }
 }
 

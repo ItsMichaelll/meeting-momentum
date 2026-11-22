@@ -37,6 +37,7 @@ def main():
             check=True,
         )
         shutil.copy2(backend / "Handler.py", Path(staging) / "Handler.py")
+        shutil.copy2(backend / "BedrockJobs.py", Path(staging) / "BedrockJobs.py")
         shutil.copy2(backend / "InitSchema.py", Path(staging) / "InitSchema.py")
         shutil.copy2(backend / "VerifySeed.py", Path(staging) / "VerifySeed.py")
         shutil.copy2(
