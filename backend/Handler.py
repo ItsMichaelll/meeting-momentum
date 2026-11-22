@@ -1555,9 +1555,12 @@ def _review_action_draft(cur, event, meeting, draft_id, user_id):
         )
         cur.execute(
             """INSERT INTO action_items(meeting_id,created_by,assignee_id,description,due_at,source_draft_id)
-                VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(source_draft_id) DO NOTHING""",
+                VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(source_draft_id) DO NOTHING RETURNING id""",
             (meeting["id"], user_id, assignee_id, description, due, draft["id"]),
         )
+        created_item = cur.fetchone()
+        if created_item:
+            _sync_reminder(cur, created_item["id"])
     else:
         cur.execute(
             """UPDATE action_item_drafts SET review_status = 'rejected', reviewed_by = %s,

@@ -87,6 +87,8 @@ module "lambda" {
   transcript_bucket_name     = module.transcribe.transcribe_bucket_id
   transcript_bucket_arn      = module.transcribe.transcribe_bucket_arn
   transcribe_vocabulary_name = module.transcribe.vocabulary_name
+  bedrock_model_id           = module.bedrock.model_id
+  bedrock_model_arn          = module.bedrock.model_arn
 
   reminder_topic_arn            = module.sns.topic_arn
   reminder_schedule_group       = module.reminder_scheduler.group_name
@@ -94,9 +96,6 @@ module "lambda" {
   reminder_scheduler_role_arn   = module.reminder_scheduler.role_arn
   reminder_lead_minutes         = var.reminder_lead_minutes
   site_url                      = module.s3_frontend.website_url
-
-  bedrock_model_id  = module.bedrock.model_id
-  bedrock_model_arn = module.bedrock.model_arn
 }
 
 resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {

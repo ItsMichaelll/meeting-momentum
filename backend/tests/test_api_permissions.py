@@ -2365,7 +2365,7 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertNotIn("secret", json.dumps(data))
         self.assertEqual(self.search("meeting")[0], 200)
-        
+
     def test_directory_only_exposes_display_names_and_ids(self):
         status, data = self.call("GET", "/users")
         self.assertEqual(status, 200)

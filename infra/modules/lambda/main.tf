@@ -120,15 +120,14 @@ resource "aws_lambda_function" "this" {
       MEDIA_BUCKET          = var.media_bucket_name
       TRANSCRIPT_BUCKET     = var.transcript_bucket_name
       TRANSCRIBE_VOCABULARY = var.transcribe_vocabulary_name
+      BEDROCK_MODEL_ID      = var.bedrock_model_id
+      BEDROCK_WORKER_NAME   = aws_lambda_function.bedrock_worker.function_name
 
       REMINDER_TOPIC_ARN          = var.reminder_topic_arn
       REMINDER_SCHEDULE_GROUP     = var.reminder_schedule_group
       REMINDER_SCHEDULER_ROLE_ARN = var.reminder_scheduler_role_arn
       REMINDER_FUNCTION_ARN       = aws_lambda_function.reminders.arn
       REMINDER_LEAD_MINUTES       = tostring(var.reminder_lead_minutes)
-
-      BEDROCK_MODEL_ID    = var.bedrock_model_id
-      BEDROCK_WORKER_NAME = aws_lambda_function.bedrock_worker.function_name
     }
   }
 
@@ -136,6 +135,7 @@ resource "aws_lambda_function" "this" {
     aws_iam_role_policy.read_secret,
     aws_iam_role_policy.media,
     aws_iam_role_policy.reminders,
+    aws_iam_role_policy.dispatch_summary,
   ]
 }
 

@@ -63,19 +63,6 @@ data "aws_vpc_endpoint_service" "reminders" {
   service_type = "Interface"
 }
 
-# Model generation runs in a separate Lambda. Both calls stay inside the VPC.
-resource "aws_security_group" "ai_endpoints" {
-  name_prefix = "${var.name}-ai-"
-  description = "Private Bedrock and Lambda API access from application functions"
-  vpc_id      = var.vpc_id
-}
-
-data "aws_vpc_endpoint_service" "ai" {
-  for_each     = toset(["bedrock-runtime", "lambda"])
-  service      = each.key
-  service_type = "Interface"
-}
-
 # The API subscribes emails and creates reminder schedules; the reminder
 # sender publishes to SNS. Neither has internet access.
 resource "aws_vpc_endpoint" "reminders" {
@@ -94,6 +81,19 @@ resource "aws_vpc_endpoint" "reminders" {
   tags = {
     Name = "${var.name}-${each.key}"
   }
+}
+
+# Model generation runs in a separate Lambda. Both calls stay inside the VPC.
+resource "aws_security_group" "ai_endpoints" {
+  name_prefix = "${var.name}-ai-"
+  description = "Private Bedrock and Lambda API access from application functions"
+  vpc_id      = var.vpc_id
+}
+
+data "aws_vpc_endpoint_service" "ai" {
+  for_each     = toset(["bedrock-runtime", "lambda"])
+  service      = each.key
+  service_type = "Interface"
 }
 
 resource "aws_vpc_endpoint" "ai" {
