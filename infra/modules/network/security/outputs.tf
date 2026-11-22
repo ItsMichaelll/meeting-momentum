@@ -13,3 +13,7 @@ output "reminders_endpoint_security_group_id" {
 output "ai_endpoint_security_group_id" {
   value = aws_security_group.ai_endpoints.id
 }
+
+output "video_endpoint_security_group_id" {
+  value = aws_security_group.video_endpoints.id
+}

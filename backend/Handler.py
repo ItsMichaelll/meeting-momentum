@@ -21,6 +21,8 @@ _transcribe_client = None
 _sns_client = None
 _scheduler_client = None
 _summary_job_client = None
+_chime_client = None
+_media_pipelines_client = None
 logger = logging.getLogger(__name__)
 
 # Amazon Transcribe accepts media files up to 2 GB.
@@ -37,6 +39,11 @@ SEARCH_LIMIT = 50
 TRANSCRIPTION_START_GRACE = "1 minute"
 START_FAILED_MESSAGE = "Transcription couldn't start. Please try again."
 DELETING_MESSAGE = "This meeting is being deleted and can't be changed."
+VIDEO_UNAVAILABLE = "Video calling is unavailable right now. Please try again."
+# Raw capture chunks and the finished recording use separate prefixes so only
+# the finished file triggers the recording event.
+VIDEO_CAPTURE_PREFIX = "video-capture"
+VIDEO_RECORDING_PREFIX = "video-recordings"
 # Reminders go out REMINDER_LEAD_MINUTES before an item is due (24 hours by
 # default). An item due sooner than that is reminded this long after it's saved.
 REMINDER_SOON = timedelta(minutes=1)
@@ -61,6 +68,28 @@ def _transcribe():
             ),
         )
     return _transcribe_client
+
+
+def _video_config():
+    # Reached through private VPC endpoints. A join makes up to three calls
+    # inside the API's 10-second limit, so each one fails quickly.
+    return Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 1})
+
+
+def _chime():
+    global _chime_client
+    if _chime_client is None:
+        _chime_client = boto3.client("chime-sdk-meetings", config=_video_config())
+    return _chime_client
+
+
+def _media_pipelines():
+    global _media_pipelines_client
+    if _media_pipelines_client is None:
+        _media_pipelines_client = boto3.client(
+            "chime-sdk-media-pipelines", config=_video_config()
+        )
+    return _media_pipelines_client
 
 
 def _s3():
@@ -694,6 +723,19 @@ def _meeting_details(cur, meeting, user_id):
     for recording in recordings:
         recording["transcript"] = transcripts.get(str(recording["id"]))
     meeting["recordings"] = recordings
+    # A recording that never arrives must not show as processing forever. A
+    # late file still completes it through the recording event.
+    cur.execute(
+        """SELECT id, (status = 'active') AS active,
+                CASE WHEN recording_status = 'processing'
+                    AND updated_at < now() - interval '2 hours' THEN 'failed'
+                    ELSE recording_status END AS "recordingStatus"
+            FROM video_calls WHERE meeting_id = %s
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
+        (meeting["id"],),
+    )
+    video_call = cur.fetchone()
+    meeting["videoCall"] = dict(video_call) if video_call else None
     meeting["summaries"] = _meeting_summaries(
         cur, meeting["id"], user_id == meeting["ownerId"]
     )
@@ -1223,6 +1265,215 @@ def _update_action(cur, event, item_id, profile):
     return response(200, {"actionItem": _action_item(cur, item["id"], user_id)})
 
 
+def _active_video_call(cur, meeting_id):
+    cur.execute(
+        "SELECT * FROM video_calls WHERE meeting_id = %s AND status = 'active' FOR UPDATE",
+        (meeting_id,),
+    )
+    return cur.fetchone()
+
+
+def _mark_video_call_ended(cur, call_id):
+    # Chime stops any running capture when its meeting ends.
+    cur.execute(
+        """UPDATE video_calls SET status = 'ended', ended_at = now(),
+            recording_status = CASE WHEN recording_status = 'recording'
+                THEN 'processing' ELSE recording_status END
+            WHERE id = %s AND status = 'active'""",
+        (call_id,),
+    )
+
+
+def _video_unavailable(error):
+    logger.warning("Chime request failed (%s)", _error_code(error))
+    return ApiError(503, VIDEO_UNAVAILABLE)
+
+
+def _join_video_call(cur, meeting, user_id):
+    call = _active_video_call(cur, meeting["id"])
+    chime_meeting = None
+    try:
+        if call:
+            try:
+                chime_meeting = _chime().get_meeting(
+                    MeetingId=call["chime_meeting_id"]
+                )["Meeting"]
+            except ClientError as error:
+                # Chime ends meetings that everyone has left.
+                if _error_code(error) != "NotFoundException":
+                    raise
+                _mark_video_call_ended(cur, call["id"])
+                cur.connection.commit()
+                call = None
+        if not call:
+            if not meeting["canManage"]:
+                raise ApiError(409, "The meeting owner hasn't started the video call.")
+            if meeting["status"] == "cancelled":
+                raise ApiError(409, "A cancelled meeting can't start a video call.")
+            call_id = str(uuid4())
+            chime_meeting = _chime().create_meeting(
+                ClientRequestToken=call_id,
+                MediaRegion=os.environ["AWS_REGION"],
+                ExternalMeetingId=str(meeting["id"]),
+            )["Meeting"]
+            cur.execute(
+                """INSERT INTO video_calls (id, meeting_id, started_by,
+                    chime_meeting_id, chime_meeting_arn)
+                    VALUES (%s, %s, %s, %s, %s) RETURNING *""",
+                (
+                    call_id,
+                    meeting["id"],
+                    user_id,
+                    chime_meeting["MeetingId"],
+                    chime_meeting["MeetingArn"],
+                ),
+            )
+            call = cur.fetchone()
+            # Keep the call if adding this attendee fails, so a retry reuses it.
+            cur.connection.commit()
+        # Chime returns the same attendee for a repeated external user ID.
+        attendee = _chime().create_attendee(
+            MeetingId=call["chime_meeting_id"], ExternalUserId=str(user_id)
+        )["Attendee"]
+    except (ClientError, BotoCoreError) as error:
+        raise _video_unavailable(error) from None
+    return response(
+        200,
+        {
+            "callId": call["id"],
+            "recordingStatus": call["recording_status"],
+            "session": {
+                "meeting": {"Meeting": chime_meeting},
+                "attendee": {"Attendee": attendee},
+            },
+        },
+    )
+
+
+def _end_video_call(cur, meeting, user_id):
+    call = _active_video_call(cur, meeting["id"])
+    if call:
+        try:
+            _chime().delete_meeting(MeetingId=call["chime_meeting_id"])
+        except (ClientError, BotoCoreError) as error:
+            if _error_code(error) != "NotFoundException":
+                raise _video_unavailable(error) from None
+        _mark_video_call_ended(cur, call["id"])
+    return _meeting_details(cur, meeting, user_id)
+
+
+def _start_video_recording(cur, meeting, user_id):
+    call = _active_video_call(cur, meeting["id"])
+    if not call:
+        raise ApiError(409, "Start the video call before recording it.")
+    if call["recording_status"] != "none":
+        raise ApiError(409, "This video call has already been recorded.")
+    bucket = os.environ["MEDIA_BUCKET"]
+    path = f"{meeting['id']}/{call['id']}"
+    disabled = {"State": "Disabled"}
+    try:
+        # The call ID makes a retried request return the same pipeline.
+        capture = _media_pipelines().create_media_capture_pipeline(
+            SourceType="ChimeSdkMeeting",
+            SourceArn=call["chime_meeting_arn"],
+            SinkType="S3Bucket",
+            SinkArn=f"arn:aws:s3:::{bucket}/{VIDEO_CAPTURE_PREFIX}/{path}",
+            ClientRequestToken=str(call["id"]),
+            ChimeSdkMeetingConfiguration={
+                "ArtifactsConfiguration": {
+                    "Audio": {"MuxType": "AudioWithCompositedVideo"},
+                    "Video": {"State": "Disabled"},
+                    "Content": {"State": "Disabled"},
+                    "CompositedVideo": {
+                        "Layout": "GridView",
+                        "Resolution": "HD",
+                        "GridViewConfiguration": {
+                            "ContentShareLayout": "Horizontal"
+                        },
+                    },
+                }
+            },
+        )["MediaCapturePipeline"]
+    except (ClientError, BotoCoreError) as error:
+        raise _video_unavailable(error) from None
+    cur.execute(
+        """UPDATE video_calls SET recording_status = 'recording',
+            capture_pipeline_id = %s, capture_pipeline_arn = %s WHERE id = %s""",
+        (capture["MediaPipelineId"], capture["MediaPipelineArn"], call["id"]),
+    )
+    cur.connection.commit()
+    try:
+        # Waits for the capture to stop, then joins its chunks into one MP4.
+        concatenation = _media_pipelines().create_media_concatenation_pipeline(
+            ClientRequestToken=str(call["id"]),
+            Sources=[
+                {
+                    "Type": "MediaCapturePipeline",
+                    "MediaCapturePipelineSourceConfiguration": {
+                        "MediaPipelineArn": capture["MediaPipelineArn"],
+                        "ChimeSdkMeetingConfiguration": {
+                            "ArtifactsConfiguration": {
+                                "Audio": {"State": "Enabled"},
+                                "Video": disabled,
+                                "Content": disabled,
+                                "DataChannel": disabled,
+                                "TranscriptionMessages": disabled,
+                                "MeetingEvents": disabled,
+                                "CompositedVideo": disabled,
+                            }
+                        },
+                    },
+                }
+            ],
+            Sinks=[
+                {
+                    "Type": "S3Bucket",
+                    "S3BucketSinkConfiguration": {
+                        "Destination": f"arn:aws:s3:::{bucket}/{VIDEO_RECORDING_PREFIX}/{path}"
+                    },
+                }
+            ],
+        )["MediaConcatenationPipeline"]
+    except (ClientError, BotoCoreError) as error:
+        # Without a concatenation there is no usable file, so stop capturing.
+        logger.warning("Recording could not be prepared (%s)", _error_code(error))
+        try:
+            _media_pipelines().delete_media_capture_pipeline(
+                MediaPipelineId=capture["MediaPipelineId"]
+            )
+        except (ClientError, BotoCoreError) as cleanup:
+            logger.warning("Capture cleanup failed (%s)", _error_code(cleanup))
+        cur.execute(
+            "UPDATE video_calls SET recording_status = 'failed' WHERE id = %s",
+            (call["id"],),
+        )
+        cur.connection.commit()
+        raise ApiError(503, VIDEO_UNAVAILABLE) from None
+    cur.execute(
+        "UPDATE video_calls SET concatenation_pipeline_id = %s WHERE id = %s",
+        (concatenation["MediaPipelineId"], call["id"]),
+    )
+    return _meeting_details(cur, meeting, user_id)
+
+
+def _stop_video_recording(cur, meeting, user_id):
+    call = _active_video_call(cur, meeting["id"])
+    if not call or call["recording_status"] != "recording":
+        raise ApiError(409, "This video call isn't being recorded.")
+    try:
+        _media_pipelines().delete_media_capture_pipeline(
+            MediaPipelineId=call["capture_pipeline_id"]
+        )
+    except (ClientError, BotoCoreError) as error:
+        if _error_code(error) != "NotFoundException":
+            raise _video_unavailable(error) from None
+    cur.execute(
+        "UPDATE video_calls SET recording_status = 'processing' WHERE id = %s",
+        (call["id"],),
+    )
+    return _meeting_details(cur, meeting, user_id)
+
+
 def _delete_meeting(cur, meeting):
     """Delete a meeting in resumable steps.
 
@@ -1292,6 +1543,22 @@ def _delete_meeting(cur, meeting):
                 "Some reminders couldn't be cancelled yet. The meeting is marked as "
                 "deleting; try deleting it again.",
             ) from None
+    # A live call would keep running and billing after its meeting is gone.
+    cur.execute(
+        "SELECT id, chime_meeting_id FROM video_calls WHERE meeting_id = %s AND status = 'active'",
+        (meeting_id,),
+    )
+    for call in cur.fetchall():
+        try:
+            _chime().delete_meeting(MeetingId=call["chime_meeting_id"])
+        except (ClientError, BotoCoreError) as error:
+            if _error_code(error) != "NotFoundException":
+                logger.warning("Video call cleanup failed (%s)", _error_code(error))
+                raise ApiError(
+                    503,
+                    "The video call couldn't be ended yet. The meeting is marked as "
+                    "deleting; try deleting it again.",
+                ) from None
     for stored in stored_files:
         try:
             # Succeeds when the object is already gone, so retries are safe.
@@ -1315,6 +1582,7 @@ def _delete_meeting(cur, meeting):
         (meeting_id,),
     )
     cur.execute("DELETE FROM ai_results WHERE meeting_id = %s", (meeting_id,))
+    cur.execute("DELETE FROM video_calls WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM uploaded_files WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM decisions WHERE meeting_id = %s", (meeting_id,))
     cur.execute("DELETE FROM meeting_participants WHERE meeting_id = %s", (meeting_id,))
@@ -1717,6 +1985,20 @@ def _dispatch(cur, event, method, path, profile):
                 cur, match[1], user_id, owner_only=True, lock=True, editing=True
             )
             return _retry_transcription(cur, meeting, match[2], user_id)
+    elif match := re.fullmatch(r"/meetings/([^/]+)/video-call(/recording)?", path):
+        if method in ("POST", "DELETE"):
+            # Any participant may join; only the owner controls the call itself.
+            joining = match[2] is None and method == "POST"
+            meeting = _meeting(
+                cur, match[1], user_id, owner_only=not joining, lock=True, editing=True
+            )
+            if joining:
+                return _join_video_call(cur, meeting, user_id)
+            if match[2] is None:
+                return _end_video_call(cur, meeting, user_id)
+            if method == "POST":
+                return _start_video_recording(cur, meeting, user_id)
+            return _stop_video_recording(cur, meeting, user_id)
     elif match := re.fullmatch(r"/meetings/([^/]+)/summaries(?:/([^/]+))?", path):
         meeting = _meeting(
             cur, match[1], user_id, owner_only=True, lock=True, editing=True

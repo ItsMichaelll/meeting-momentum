@@ -25,6 +25,7 @@ import { MeetingDecisions } from "./meeting-decisions";
 import { MeetingForm } from "./meeting-form";
 import { MeetingRecordings } from "./meeting-recordings";
 import { MeetingSummaries } from "./meeting-summaries";
+import { MeetingVideo } from "./meeting-video";
 import { SuccessNotice } from "./success-notice";
 import { useUploadsInProgress } from "./upload-provider";
 
@@ -221,6 +222,7 @@ function MeetingDetailView({
       )}
       <div className="meeting-detail-layout">
         <div className="meeting-main-column">
+          <MeetingVideo meeting={meeting} onChange={onChange} />
           <MeetingSummaries
             meeting={meeting}
             onChange={onChange}

@@ -1,6 +1,6 @@
 # Database schema
 
-PostgreSQL 14+. `schema.sql` creates the nine application tables, their constraints
+PostgreSQL 14+. `schema.sql` creates the ten application tables, their constraints
 and indexes, the `updated_at` triggers, and the `overdue_action_items` view.
 Cognito manages credentials; `users.cognito_sub` links the application profile.
 Recordings and documents use `uploaded_files`; transcripts and summaries use

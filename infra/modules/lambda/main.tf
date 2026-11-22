@@ -89,6 +89,34 @@ resource "aws_iam_role_policy" "reminders" {
   policy = data.aws_iam_policy_document.reminders.json
 }
 
+# Creates and ends Chime calls and records them to the media bucket.
+data "aws_iam_policy_document" "video" {
+  statement {
+    actions = [
+      "chime:CreateMeeting",
+      "chime:GetMeeting",
+      "chime:DeleteMeeting",
+      "chime:CreateAttendee",
+      "chime:CreateMediaCapturePipeline",
+      "chime:CreateMediaConcatenationPipeline",
+      "chime:DeleteMediaCapturePipeline",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    # Chime checks the destination bucket before it starts recording.
+    actions   = ["s3:GetBucketPolicy", "s3:GetBucketLocation"]
+    resources = [var.media_bucket_arn]
+  }
+}
+
+resource "aws_iam_role_policy" "video" {
+  name   = "video-calls"
+  role   = var.execution_role_name
+  policy = data.aws_iam_policy_document.video.json
+}
+
 data "archive_file" "lambda_zip" {
   # Run backend/build_lambda.py before Terraform to include Linux dependencies.
   type        = "zip"
@@ -136,6 +164,7 @@ resource "aws_lambda_function" "this" {
     aws_iam_role_policy.media,
     aws_iam_role_policy.reminders,
     aws_iam_role_policy.dispatch_summary,
+    aws_iam_role_policy.video,
   ]
 }
 
@@ -331,4 +360,83 @@ resource "aws_iam_role_policy" "dispatch_summary" {
   name   = "dispatch-meeting-summary"
   role   = var.execution_role_name
   policy = data.aws_iam_policy_document.dispatch_summary.json
+}
+
+# Saves finished call recordings and keeps call status in step with Chime.
+resource "aws_lambda_function" "video_events" {
+  filename         = data.archive_file.lambda_zip.output_path
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  function_name    = "momentum_video_events"
+  role             = var.execution_role_arn
+  handler          = "VideoEvents.lambda_handler"
+  runtime          = var.runtime
+  architectures    = ["x86_64"]
+  memory_size      = var.memory_size
+  timeout          = 30
+
+  vpc_config {
+    subnet_ids         = var.private_subnet_ids
+    security_group_ids = [aws_security_group.lambda.id]
+  }
+
+  environment {
+    variables = {
+      DB_HOST               = var.db_host
+      DB_PORT               = tostring(var.db_port)
+      DB_NAME               = var.db_name
+      DB_SECRET_ARN         = var.db_secret_arn
+      MEDIA_BUCKET          = var.media_bucket_name
+      TRANSCRIPT_BUCKET     = var.transcript_bucket_name
+      TRANSCRIBE_VOCABULARY = var.transcribe_vocabulary_name
+    }
+  }
+
+  depends_on = [aws_iam_role_policy.read_secret, aws_iam_role_policy.media]
+}
+
+resource "aws_cloudwatch_event_rule" "video_events" {
+  name        = "momentum-video-events"
+  description = "Ended Chime meetings and failed recording pipelines."
+
+  event_pattern = jsonencode({
+    source        = ["aws.chime"]
+    "detail-type" = ["Chime Meeting State Change", "Chime Media Pipeline State Change"]
+    detail = {
+      eventType = ["chime:MeetingEnded", "chime:MediaPipelinePermanentFailure"]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "video_events" {
+  rule = aws_cloudwatch_event_rule.video_events.name
+  arn  = aws_lambda_function.video_events.arn
+}
+
+resource "aws_lambda_permission" "video_events" {
+  statement_id  = "AllowChimeEvents"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.video_events.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.video_events.arn
+}
+
+resource "aws_lambda_permission" "video_recordings" {
+  statement_id  = "AllowFinishedRecordings"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.video_events.function_name
+  principal     = "s3.amazonaws.com"
+  source_arn    = var.media_bucket_arn
+}
+
+resource "aws_s3_bucket_notification" "video_recordings" {
+  bucket = var.media_bucket_name
+
+  lambda_function {
+    lambda_function_arn = aws_lambda_function.video_events.arn
+    events              = ["s3:ObjectCreated:*"]
+    filter_prefix       = "video-recordings/"
+    filter_suffix       = ".mp4"
+  }
+
+  depends_on = [aws_lambda_permission.video_recordings]
 }

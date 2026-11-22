@@ -81,6 +81,11 @@ class ApiPermissionTests(unittest.TestCase):
         )
         cls.reminders = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.reminders)
+        spec = importlib.util.spec_from_file_location(
+            "video_events", BACKEND / "VideoEvents.py"
+        )
+        cls.video_events = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.video_events)
         cls.db = psycopg2.connect("")
         cls.schema = "api_test_" + uuid4().hex
         cls.db.autocommit = True
@@ -184,6 +189,182 @@ class ApiPermissionTests(unittest.TestCase):
         with self.db, self.db.cursor() as cur:
             cur.execute(query, params)
             return cur.fetchone()[0]
+
+    def video_clients(self):
+        """Fake Chime clients that still enforce the real AWS request shapes."""
+        import boto3
+        from botocore.validate import ParamValidator
+
+        def checked(service, operation, result):
+            model = boto3.client(
+                service,
+                region_name="us-east-1",
+                aws_access_key_id="test",
+                aws_secret_access_key="test",
+            ).meta.service_model.operation_model(operation)
+
+            def call(**params):
+                report = ParamValidator().validate(params, model.input_shape)
+                self.assertFalse(report.has_errors(), report.generate_report())
+                return result
+
+            return MagicMock(side_effect=call)
+
+        arn = "arn:aws:chime:us-east-1:111111111111:meeting/chime-meeting"
+        chime = MagicMock()
+        chime.create_meeting = checked(
+            "chime-sdk-meetings",
+            "CreateMeeting",
+            {"Meeting": {"MeetingId": "chime-meeting", "MeetingArn": arn}},
+        )
+        chime.get_meeting.return_value = {
+            "Meeting": {"MeetingId": "chime-meeting", "MeetingArn": arn}
+        }
+        chime.create_attendee = checked(
+            "chime-sdk-meetings",
+            "CreateAttendee",
+            {"Attendee": {"AttendeeId": "attendee", "JoinToken": "token"}},
+        )
+        pipelines = MagicMock()
+        pipelines.create_media_capture_pipeline = checked(
+            "chime-sdk-media-pipelines",
+            "CreateMediaCapturePipeline",
+            {
+                "MediaCapturePipeline": {
+                    "MediaPipelineId": "capture-id",
+                    "MediaPipelineArn": "arn:aws:chime:us-east-1:111111111111:media-pipeline/capture-id",
+                }
+            },
+        )
+        pipelines.create_media_concatenation_pipeline = checked(
+            "chime-sdk-media-pipelines",
+            "CreateMediaConcatenationPipeline",
+            {"MediaConcatenationPipeline": {"MediaPipelineId": "concat-id"}},
+        )
+        transcribe = MagicMock()
+        s3 = MagicMock()
+        fakes = [
+            patch.object(self.handler, "_chime", return_value=chime),
+            patch.object(self.handler, "_media_pipelines", return_value=pipelines),
+            patch.object(self.handler, "_s3", return_value=s3),
+            patch.object(self.video_events.Handler, "_get_conn", return_value=self.db),
+            patch.object(self.video_events.Handler, "_s3", return_value=s3),
+            patch.object(
+                self.video_events.Handler, "_transcribe", return_value=transcribe
+            ),
+            patch.dict(
+                os.environ,
+                {
+                    "AWS_REGION": "us-east-1",
+                    "MEDIA_BUCKET": "media",
+                    "TRANSCRIPT_BUCKET": "transcripts",
+                    "TRANSCRIBE_VOCABULARY": "vocabulary",
+                },
+            ),
+        ]
+        for fake in fakes:
+            fake.start()
+            self.addCleanup(fake.stop)
+        return chime, pipelines, transcribe, s3
+
+    def recording_event(self, call_id, meeting_id=MEETING):
+        key = f"video-recordings/{meeting_id}/{call_id}/audio/concat-id.mp4"
+        return {
+            "Records": [
+                {
+                    "s3": {
+                        "bucket": {"name": "media"},
+                        "object": {"key": key, "size": 1234},
+                    }
+                }
+            ]
+        }
+
+    def test_video_call_access_follows_meeting_roles(self):
+        chime, _, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        self.assertEqual(self.call("POST", path, "member")[0], 409)
+        self.assertEqual(self.call("POST", path, "outsider")[0], 404)
+        status, started = self.call("POST", path)
+        self.assertEqual(status, 200)
+        status, joined = self.call("POST", path, "member")
+        self.assertEqual(status, 200)
+        self.assertEqual(joined["callId"], started["callId"])
+        chime.create_meeting.assert_called_once()
+        self.assertEqual(self.call("DELETE", path, "member")[0], 403)
+        self.assertEqual(self.call("POST", f"{path}/recording", "member")[0], 403)
+        self.assertTrue(self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]["active"])
+        status, ended = self.call("DELETE", path)
+        self.assertEqual(status, 200)
+        self.assertFalse(ended["meeting"]["videoCall"]["active"])
+        chime.delete_meeting.assert_called_once_with(MeetingId="chime-meeting")
+
+    def test_video_recording_becomes_a_transcribed_recording_once(self):
+        _, pipelines, transcribe, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        call_id = self.call("POST", path)[1]["callId"]
+        status, data = self.call("POST", f"{path}/recording")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["meeting"]["videoCall"]["recordingStatus"], "recording")
+        self.assertEqual(self.call("POST", f"{path}/recording")[0], 409)
+        status, data = self.call("DELETE", f"{path}/recording")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["meeting"]["videoCall"]["recordingStatus"], "processing")
+        pipelines.delete_media_capture_pipeline.assert_called_once_with(
+            MediaPipelineId="capture-id"
+        )
+        event_data = self.recording_event(call_id)
+        self.assertEqual(self.video_events.lambda_handler(event_data, None)["updated"], 1)
+        self.assertEqual(self.video_events.lambda_handler(event_data, None)["updated"], 0)
+        transcribe.start_transcription_job.assert_called_once()
+        meeting = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]
+        self.assertEqual(meeting["videoCall"]["recordingStatus"], "ready")
+        self.assertEqual(len(meeting["recordings"]), 1)
+
+    def test_chime_events_settle_calls_and_failed_recordings(self):
+        self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        self.call("POST", path)
+        self.call("POST", f"{path}/recording")
+        self.video_events.lambda_handler(
+            {
+                "source": "aws.chime",
+                "detail": {
+                    "eventType": "chime:MeetingEnded",
+                    "meetingId": "chime-meeting",
+                },
+            },
+            None,
+        )
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertFalse(call["active"])
+        self.assertEqual(call["recordingStatus"], "processing")
+        self.video_events.lambda_handler(
+            {
+                "source": "aws.chime",
+                "detail": {
+                    "eventType": "chime:MediaPipelinePermanentFailure",
+                    "mediaPipelineId": "concat-id",
+                },
+            },
+            None,
+        )
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertEqual(call["recordingStatus"], "failed")
+
+    def test_deleting_meeting_ends_call_and_discards_late_recording(self):
+        chime, _, transcribe, s3 = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        call_id = self.call("POST", path)[1]["callId"]
+        self.call("POST", f"{path}/recording")
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        chime.delete_meeting.assert_called_once_with(MeetingId="chime-meeting")
+        self.assertEqual(self.scalar("SELECT count(*) FROM video_calls"), 0)
+        event_data = self.recording_event(call_id)
+        self.assertEqual(self.video_events.lambda_handler(event_data, None)["updated"], 0)
+        key = event_data["Records"][0]["s3"]["object"]["key"]
+        s3.delete_object.assert_called_with(Bucket="media", Key=key)
+        transcribe.start_transcription_job.assert_not_called()
 
     def test_owner_permanently_deletes_meeting_and_linked_records(self):
         with self.db, self.db.cursor() as cur:
