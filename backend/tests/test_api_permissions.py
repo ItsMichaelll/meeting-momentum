@@ -28,6 +28,13 @@ OTHER_MEETING = "66666666-6666-4666-8666-666666666666"
 ITEM = "77777777-7777-4777-8777-777777777777"
 
 
+def aws_error(code, operation):
+    # Imported here so the module still loads, and skips, without botocore.
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code}}, operation)
+
+
 def event(method, path, subject="owner", body=None):
     result = {
         "httpMethod": method,
@@ -69,6 +76,11 @@ class ApiPermissionTests(unittest.TestCase):
         )
         cls.events = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.events)
+        spec = importlib.util.spec_from_file_location(
+            "reminder_sender", BACKEND / "Reminders.py"
+        )
+        cls.reminders = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.reminders)
         cls.db = psycopg2.connect("")
         cls.schema = "api_test_" + uuid4().hex
         cls.db.autocommit = True
@@ -133,6 +145,36 @@ class ApiPermissionTests(unittest.TestCase):
         )
         self.connection_patch.start()
         self.addCleanup(self.connection_patch.stop)
+        # Reminder calls go to these fakes; no test reaches SNS or Scheduler.
+        self.sns = MagicMock()
+        self.sns.subscribe.side_effect = lambda **_: {
+            "SubscriptionArn": f"arn:aws:sns:us-east-1:111111111111:reminders:{uuid4()}"
+        }
+        self.set_confirmation("true")
+        self.scheduler = MagicMock()
+        for target in (self.handler, self.reminders.Handler):
+            for name, client in (("_sns", self.sns), ("_scheduler", self.scheduler)):
+                fake = patch.object(target, name, return_value=client)
+                fake.start()
+                self.addCleanup(fake.stop)
+        settings = patch.dict(
+            os.environ,
+            {
+                "REMINDER_TOPIC_ARN": "arn:aws:sns:us-east-1:111111111111:reminders",
+                "REMINDER_SCHEDULE_GROUP": "reminders",
+                "REMINDER_SCHEDULER_ROLE_ARN": "arn:aws:iam::111111111111:role/scheduler",
+                "REMINDER_FUNCTION_ARN": "arn:aws:lambda:us-east-1:111111111111:function:reminders",
+                "SITE_URL": "http://site.example",
+            },
+        )
+        settings.start()
+        self.addCleanup(settings.stop)
+
+    def set_confirmation(self, pending):
+        self.sns.get_subscription_attributes.side_effect = None
+        self.sns.get_subscription_attributes.return_value = {
+            "Attributes": {"PendingConfirmation": pending}
+        }
 
     def call(self, method, path, subject="owner", body=None):
         result = self.handler.lambda_handler(event(method, path, subject, body), None)
@@ -390,9 +432,7 @@ class ApiPermissionTests(unittest.TestCase):
 
         storage = MagicMock()
         storage.generate_presigned_post.return_value = {"url": "u", "fields": {}}
-        storage.head_object.side_effect = ClientError(
-            {"Error": {"Code": "404"}}, "HeadObject"
-        )
+        storage.head_object.side_effect = aws_error("404", "HeadObject")
         with (
             patch.dict(os.environ, {"MEDIA_BUCKET": "media-bucket"}),
             patch.object(self.handler, "_s3", return_value=storage),
@@ -926,9 +966,7 @@ class ApiPermissionTests(unittest.TestCase):
             ReadTimeoutError(endpoint_url="https://transcribe.example"),
             None,
         ]
-        transcriber.get_transcription_job.side_effect = ClientError(
-            {"Error": {"Code": "NotFoundException"}}, "GetTranscriptionJob"
-        )
+        transcriber.get_transcription_job.side_effect = aws_error("NotFoundException", "GetTranscriptionJob")
         recording_id, meeting = self.upload(transcriber)
         lost_id = meeting["recordings"][0]["transcript"]["id"]
         self.age_attempts()
@@ -949,9 +987,7 @@ class ApiPermissionTests(unittest.TestCase):
         from botocore.exceptions import ClientError
 
         transcriber = MagicMock()
-        transcriber.start_transcription_job.side_effect = ClientError(
-            {"Error": {"Code": "ConflictException"}}, "StartTranscriptionJob"
-        )
+        transcriber.start_transcription_job.side_effect = aws_error("ConflictException", "StartTranscriptionJob")
         _, meeting = self.upload(transcriber)
         self.assertEqual(meeting["recordings"][0]["transcript"]["status"], "processing")
 
@@ -1127,16 +1163,305 @@ class ApiPermissionTests(unittest.TestCase):
         request["requestContext"] = {}
         self.assertEqual(self.handler.lambda_handler(request, None)["statusCode"], 401)
 
-    def test_deletion_preserves_links_to_external_jobs(self):
+    def test_deletion_cancels_reminder_schedules_before_removing_rows(self):
         with self.db, self.db.cursor() as cur:
             cur.execute(
-                "INSERT INTO reminders(action_item_id,recipient_id,scheduled_for,scheduler_name) VALUES(%s,%s,now(),'external-schedule')",
+                "INSERT INTO reminders(action_item_id,recipient_id,scheduled_for,scheduler_name,status) VALUES(%s,%s,now(),'mm-reminder-1','scheduled')",
                 (ITEM, MEMBER),
             )
-        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 409)
-        self.assertEqual(self.scalar("SELECT count(*) FROM meetings"), 2)
-        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+        # A schedule that can't be removed keeps every record for a retry.
+        self.scheduler.delete_schedule.side_effect = aws_error("ThrottlingException", "DeleteSchedule")
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 503)
         self.assertEqual(self.scalar("SELECT count(*) FROM reminders"), 1)
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 1)
+        # A schedule that already ran or was removed counts as removed.
+        self.scheduler.delete_schedule.side_effect = aws_error("ResourceNotFoundException", "DeleteSchedule")
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        self.scheduler.delete_schedule.assert_called_with(
+            Name="mm-reminder-1", GroupName="reminders"
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM reminders"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM action_items"), 0)
+
+    # Reminders: EventBridge Scheduler and SNS are both faked.
+
+    def enable_reminders(self, subject="member", email="member@example.com"):
+        status, data = self.call(
+            "PATCH",
+            "/profile",
+            subject,
+            {"notificationEmail": email, "notificationsEnabled": True},
+        )
+        self.assertEqual(status, 200, data)
+        return data["profile"]
+
+    def reminder_rows(self, item=None):
+        """(recipient, status, scheduled_for, scheduler_name, error, sent_at)"""
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                """SELECT recipient_id::text, status, scheduled_for, scheduler_name,
+                        error_message, sent_at FROM reminders
+                    WHERE %s::uuid IS NULL OR action_item_id = %s::uuid
+                    ORDER BY created_at, id""",
+                (item, item),
+            )
+            return cur.fetchall()
+
+    def scheduled_times(self):
+        return [
+            call.kwargs["ScheduleExpression"]
+            for call in self.scheduler.create_schedule.call_args_list
+        ]
+
+    def create_item(self, due, assignee=MEMBER):
+        status, data = self.call(
+            "POST",
+            f"/meetings/{MEETING}/action-items",
+            body={"description": "Send the report", "assigneeId": assignee, "dueAt": due},
+        )
+        self.assertEqual(status, 201, data)
+        # Each request is its own transaction, so the newest row is this one.
+        return self.scalar(
+            "SELECT id::text FROM action_items ORDER BY created_at DESC, id DESC LIMIT 1"
+        )
+
+    def test_reminder_email_subscription_is_filtered_to_its_own_user(self):
+        profile = self.enable_reminders()
+        self.assertEqual(profile["notificationStatus"], "pending")
+        self.assertEqual(profile["reminderLeadMinutes"], 1440)
+        self.sns.subscribe.assert_called_once()
+        options = self.sns.subscribe.call_args.kwargs
+        self.assertEqual(
+            (options["Protocol"], options["Endpoint"], options["ReturnSubscriptionArn"]),
+            ("email", "member@example.com", True),
+        )
+        self.assertEqual(
+            json.loads(options["Attributes"]["FilterPolicy"]), {"recipientId": [MEMBER]}
+        )
+        self.assertEqual(options["Attributes"]["FilterPolicyScope"], "MessageAttributes")
+        # Saving again while unconfirmed resends the confirmation email.
+        self.enable_reminders()
+        self.assertEqual(self.sns.subscribe.call_count, 2)
+        self.set_confirmation("false")
+        _, loaded = self.call("GET", "/profile", "member")
+        self.assertEqual(loaded["profile"]["notificationStatus"], "confirmed")
+        self.assertNotIn("snsSubscriptionArn", loaded["profile"])
+        self.enable_reminders()
+        self.assertEqual(self.sns.subscribe.call_count, 2)
+        # A new address replaces the old subscription.
+        old_arn = self.scalar(
+            "SELECT sns_subscription_arn FROM users WHERE id = %s", (MEMBER,)
+        )
+        self.set_confirmation("true")
+        self.enable_reminders(email="new@example.com")
+        self.sns.unsubscribe.assert_called_once_with(SubscriptionArn=old_arn)
+        self.assertEqual(self.sns.subscribe.call_args.kwargs["Endpoint"], "new@example.com")
+        # Opting out removes the subscription.
+        status, data = self.call(
+            "PATCH", "/profile", "member", {"notificationsEnabled": False}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["profile"]["notificationStatus"], "off")
+        self.assertEqual(self.sns.unsubscribe.call_count, 2)
+        self.assertIsNone(
+            self.scalar("SELECT sns_subscription_arn FROM users WHERE id = %s", (MEMBER,))
+        )
+        # Another user's profile is untouched throughout.
+        self.assertIsNone(
+            self.scalar("SELECT sns_subscription_arn FROM users WHERE id = %s", (OWNER,))
+        )
+
+    def test_unsubscribed_or_failed_subscriptions_are_reported(self):
+        self.enable_reminders()
+        self.sns.get_subscription_attributes.side_effect = aws_error("NotFound", "GetSubscriptionAttributes")
+        _, loaded = self.call("GET", "/profile", "member")
+        self.assertEqual(loaded["profile"]["notificationStatus"], "unsubscribed")
+        self.sns.subscribe.side_effect = aws_error("InternalError", "Subscribe")
+        status, _ = self.call(
+            "PATCH",
+            "/profile",
+            "owner",
+            {"notificationEmail": "owner@example.com", "notificationsEnabled": True},
+        )
+        self.assertEqual(status, 503)
+        self.assertFalse(
+            self.scalar("SELECT notifications_enabled FROM users WHERE id = %s", (OWNER,))
+        )
+
+    def test_reminder_is_scheduled_a_day_before_due_in_utc(self):
+        self.enable_reminders()
+        self.scheduler.reset_mock()
+        item = self.create_item("2030-01-10T15:30:00-05:00")
+        self.assertEqual(self.scheduled_times(), ["at(2030-01-09T20:30:00)"])
+        options = self.scheduler.create_schedule.call_args.kwargs
+        self.assertEqual(options["ScheduleExpressionTimezone"], "UTC")
+        self.assertEqual(options["GroupName"], "reminders")
+        self.assertEqual(options["ActionAfterCompletion"], "DELETE")
+        self.assertEqual(options["FlexibleTimeWindow"], {"Mode": "OFF"})
+        self.assertTrue(options["Target"]["Arn"].endswith(":function:reminders"))
+        [row] = self.reminder_rows(item)
+        self.assertEqual((row[0], row[1], row[3]), (MEMBER, "scheduled", options["Name"]))
+        self.assertEqual(
+            json.loads(options["Target"]["Input"]),
+            {
+                "reminderId": self.scalar(
+                    "SELECT id::text FROM reminders WHERE action_item_id = %s", (item,)
+                )
+            },
+        )
+        # Only the assignee sees the reminder's status.
+        _, mine = self.call("GET", "/action-items", "member")
+        seen = next(i for i in mine["actionItems"] if i["id"] == item)
+        self.assertEqual(seen["reminderStatus"], "scheduled")
+        _, owned = self.call("GET", "/action-items", "owner")
+        seen = next(i for i in owned["actionItems"] if i["id"] == item)
+        self.assertIsNone(seen["reminderStatus"])
+
+    def test_reminder_follows_due_date_assignee_and_completion(self):
+        self.enable_reminders()
+        self.scheduler.reset_mock()
+        item = self.create_item("2030-01-10T15:30:00Z")
+        path = "/action-items/" + item
+        first_name = self.scheduler.create_schedule.call_args.kwargs["Name"]
+        # A new due date replaces the schedule.
+        self.assertEqual(
+            self.call("PATCH", path, body={"dueAt": "2030-01-12T09:00:00Z"})[0], 200
+        )
+        self.scheduler.delete_schedule.assert_called_once_with(
+            Name=first_name, GroupName="reminders"
+        )
+        self.assertEqual(self.scheduled_times()[-1], "at(2030-01-11T09:00:00)")
+        rows = self.reminder_rows(item)
+        self.assertEqual([r[1] for r in rows], ["cancelled", "scheduled"])
+        self.assertEqual(rows[0][4], "The due date changed.")
+        # Unrelated edits leave it alone.
+        calls = len(self.scheduled_times())
+        self.call("PATCH", path, body={"description": "Send the final report"})
+        self.call("PATCH", path, "member", {"progressNotes": "Drafting"})
+        self.assertEqual(len(self.scheduled_times()), calls)
+        # Completing cancels it; reopening schedules it again without a
+        # duplicate row for the same time.
+        self.call("PATCH", path, "member", {"status": "completed"})
+        self.assertEqual(self.reminder_rows(item)[-1][1], "cancelled")
+        self.call("PATCH", path, "member", {"status": "in_progress"})
+        rows = self.reminder_rows(item)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sorted(r[1] for r in rows), ["cancelled", "scheduled"])
+        # Reassigning to someone with reminders off cancels it, and nobody
+        # else is scheduled.
+        self.assertEqual(self.call("PATCH", path, body={"assigneeId": OWNER})[0], 200)
+        rows = self.reminder_rows(item)
+        self.assertEqual({r[1] for r in rows}, {"cancelled"})
+        self.assertIn("The action item was reassigned.", {r[4] for r in rows})
+        self.assertEqual({r[0] for r in self.reminder_rows()}, {MEMBER})
+
+    def test_opting_in_and_out_schedules_and_cancels_existing_work(self):
+        self.enable_reminders()
+        [row] = self.reminder_rows(ITEM)
+        self.assertEqual(row[1], "scheduled")
+        self.call("PATCH", "/profile", "member", {"notificationsEnabled": False})
+        self.scheduler.delete_schedule.assert_called_once_with(
+            Name=row[3], GroupName="reminders"
+        )
+        [row] = self.reminder_rows(ITEM)
+        self.assertEqual((row[1], row[4]), ("cancelled", "Reminders were turned off."))
+
+    def test_near_term_item_is_reminded_about_a_minute_after_saving(self):
+        self.enable_reminders()
+        due = self.scalar(
+            """SELECT to_char((now() + interval '10 minutes') AT TIME ZONE 'UTC',
+                'YYYY-MM-DD"T"HH24:MI:SS"Z"')"""
+        )
+        item = self.create_item(due)
+        [row] = self.reminder_rows(item)
+        self.assertEqual(row[1], "scheduled")
+        lead = self.scalar(
+            "SELECT extract(epoch FROM scheduled_for - now()) FROM reminders WHERE action_item_id = %s",
+            (item,),
+        )
+        self.assertTrue(30 <= lead <= 120, lead)
+        # Nothing is scheduled for a time that has already passed.
+        past = self.create_item("2020-01-01T00:00:00Z")
+        self.assertEqual(self.reminder_rows(past), [])
+
+    def test_scheduling_failure_is_recorded_and_the_item_still_saves(self):
+        self.enable_reminders()
+        self.scheduler.create_schedule.side_effect = aws_error("ThrottlingException", "CreateSchedule")
+        item = self.create_item("2030-01-10T15:30:00Z")
+        [row] = self.reminder_rows(item)
+        self.assertEqual(row[1], "failed")
+        self.assertIn("ThrottlingException", row[4])
+        _, mine = self.call("GET", "/action-items", "member")
+        seen = next(i for i in mine["actionItems"] if i["id"] == item)
+        self.assertEqual(seen["reminderStatus"], "failed")
+
+    # The sender Lambda that each schedule invokes.
+
+    def scheduled_reminder(self, confirmed=True):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                """UPDATE users SET notification_email = 'member@example.com',
+                    notifications_enabled = TRUE, sns_subscription_arn = 'arn:sub'
+                    WHERE id = %s""",
+                (MEMBER,),
+            )
+            cur.execute(
+                """INSERT INTO reminders(action_item_id,recipient_id,scheduled_for,scheduler_name,status)
+                    VALUES(%s,%s,now(),%s,'scheduled') RETURNING id::text""",
+                (ITEM, MEMBER, f"mm-reminder-{uuid4().hex}"),
+            )
+            reminder = cur.fetchone()[0]
+        self.set_confirmation("false" if confirmed else "true")
+        return reminder
+
+    def send(self, reminder_id):
+        with patch.object(self.reminders.Handler, "_get_conn", return_value=self.db):
+            return self.reminders.lambda_handler({"reminderId": reminder_id}, None)
+
+    def test_sender_publishes_only_to_the_assignee_and_records_it_once(self):
+        reminder = self.scheduled_reminder()
+        self.assertEqual(self.send(reminder), {"status": "sent"})
+        self.sns.publish.assert_called_once()
+        message = self.sns.publish.call_args.kwargs
+        self.assertEqual(
+            message["MessageAttributes"]["recipientId"],
+            {"DataType": "String", "StringValue": MEMBER},
+        )
+        for text in ("Assigned work", "Our meeting", "UTC", "http://site.example/action-items/"):
+            self.assertIn(text, message["Message"])
+        self.assertLessEqual(len(message["Subject"]), 100)
+        [row] = self.reminder_rows(ITEM)
+        self.assertEqual(row[1], "sent")
+        self.assertIsNotNone(row[5])
+        # Scheduler may invoke twice; the second does nothing.
+        self.assertEqual(self.send(reminder), {"status": "ignored"})
+        self.sns.publish.assert_called_once()
+        self.assertEqual(self.send(str(uuid4())), {"status": "ignored"})
+        self.assertEqual(self.send("not-an-id"), {"status": "ignored"})
+
+    def test_sender_records_why_a_reminder_was_not_sent(self):
+        reminder = self.scheduled_reminder(confirmed=False)
+        self.assertEqual(self.send(reminder), {"status": "failed"})
+        self.assertIn("hasn't been confirmed", self.reminder_rows(ITEM)[0][4])
+        self.sns.publish.assert_not_called()
+        with self.db, self.db.cursor() as cur:
+            cur.execute("DELETE FROM reminders")
+        reminder = self.scheduled_reminder()
+        self.sns.publish.side_effect = aws_error("InternalError", "Publish")
+        self.assertEqual(self.send(reminder), {"status": "failed"})
+        [row] = self.reminder_rows(ITEM)
+        self.assertIn("InternalError", row[4])
+        self.assertIsNone(row[5])
+        with self.db, self.db.cursor() as cur:
+            cur.execute("DELETE FROM reminders")
+            cur.execute(
+                "UPDATE action_items SET status = 'completed', completed_at = now() WHERE id = %s",
+                (ITEM,),
+            )
+        reminder = self.scheduled_reminder()
+        self.sns.publish.reset_mock()
+        self.assertEqual(self.send(reminder), {"status": "cancelled"})
+        self.sns.publish.assert_not_called()
 
     def test_new_account_gets_one_profile_without_manual_inserts(self):
         status, first = self.call("GET", "/profile", "new-user")
@@ -2040,7 +2365,7 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertNotIn("secret", json.dumps(data))
         self.assertEqual(self.search("meeting")[0], 200)
-        
+
     def test_directory_only_exposes_display_names_and_ids(self):
         status, data = self.call("GET", "/users")
         self.assertEqual(status, 200)

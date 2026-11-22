@@ -66,9 +66,9 @@ specific meeting's `owner_id`, and the owner remains a participant.
 - Unknown and inaccessible records both return `404`. A participant attempting an
   owner-only operation receives `403`. Invalid input returns `400`.
 
-The frontend's `/profile/` page displays identity and user type and saves
-notification preferences. Saving preferences does not create SNS subscriptions or
-send reminders; the reminder ticket will implement delivery/confirmation.
+The frontend's `/profile/` page displays identity and user type, saves
+notification preferences, and shows whether the notification email still needs
+to be confirmed (see [Deadline reminders](#deadline-reminders)).
 
 ### API contract
 
@@ -78,9 +78,16 @@ The existing `api_invoke_url` still ends with `/meetings`, and the frontend deri
 sibling routes from it. No new environment values are required.
 
 - `GET /profile` → `{ profile: { id, displayName, email, userType,
-notificationEmail, notificationsEnabled } }`.
+notificationEmail, notificationsEnabled, notificationStatus,
+reminderLeadMinutes } }`. `notificationStatus` is `off`, `pending` (the
+  confirmation email hasn't been confirmed), `confirmed`, `unsubscribed`, or
+  `unknown` (SNS couldn't be asked).
 - `PATCH /profile` accepts only `notificationEmail` (string or `null`) and
   `notificationsEnabled` (boolean). There is no caller-selected profile ID.
+  Turning reminders on, or changing the address, subscribes it to SNS (AWS
+  emails a confirmation link); saving again while unconfirmed resends it.
+  Turning reminders off unsubscribes and cancels scheduled reminders. Returns
+  `503` if SNS can't be reached, and nothing is saved.
 - `GET /users` → `{ users: [{ id, displayName }], currentUserId }` for participant selection.
   It does not expose other users' emails, preferences or Cognito subjects.
 - `GET /meetings` → `{ meetings: [{ id, title, startsAt, endsAt, ownerId,
@@ -101,7 +108,9 @@ true`; edits, participant changes, uploads, transcript actions and action-item
   `DELETE` again resumes. Only its owner can delete it; user profiles and other
   meetings are retained. It returns `409` while a transcription is still running
   (the API asks Transcribe for the job's status first, so a missed completion
-  event never blocks deletion) or while reminders are scheduled.
+  event never blocks deletion). Scheduled reminders are cancelled and their
+  schedules deleted first; if one can't be removed, the call returns `503`
+  and can be retried.
 - `POST /meetings/{meetingId}/recordings` (owner only) accepts `{ fileName,
 contentType: "video/mp4", sizeBytes }` for an `.mp4` up to 2 GB and returns
   `201 { recordingId, upload: { url, fields } }`. The browser posts the file
@@ -169,6 +178,9 @@ assigneeId, dueAt }`. After summary approval, accepting a draft adds one
   cancel with `status: "cancelled"`, and restore a cancelled item with
   `status: "open"`. Only the assignee reports progress, and a cancelled item is
   read-only for them. Completion time is maintained by the API.
+- Action items also include the newest reminder for the signed-in assignee only:
+  `reminderStatus`, `reminderScheduledFor`, `reminderSentAt`, `reminderError`
+  (all `null` for anyone else).
 
 Timestamps must include a timezone, for example `2026-12-01T10:00:00Z`.
 Client-supplied identity, ownership, role and completion-time fields are rejected.
@@ -177,6 +189,68 @@ The current seed uses **placeholder** Cognito subjects, not sign-in accounts. Re
 accounts will not automatically inherit those sample records. If a seed provides
 real subjects, matching profiles retain their seeded IDs, memberships and type.
 Email matching is deliberately not used to claim another profile.
+
+## Deadline reminders
+
+Assignees who turn on reminders in their profile get one email per open action
+item before it is due.
+
+**When.** `REMINDER_LEAD_MINUTES` before the due time: 24 hours by default,
+set with the Terraform variable `reminder_lead_minutes`. If that moment has
+already passed but the item isn't due yet, for example an item created due in
+3 hours, the reminder goes out about one minute after the item is saved. Items
+already past due get no reminder.
+
+**Timezone.** Due times are stored as absolute instants. Schedules are created
+with `ScheduleExpressionTimezone = "UTC"`, and the email states the due time in
+UTC (for example `Due: Fri, Jan 09, 2030 at 20:30 UTC`), so it is the same
+wherever the recipient is. The web app shows times in the browser's timezone.
+
+**How it works.**
+
+1. Creating an item, or changing its due date, assignee or status, calls
+   `_sync_reminder`. It makes one `reminders` row and one one-time EventBridge
+   Scheduler schedule (`at(...)`, group `meeting-momentum-<env>-reminders`,
+   deleted after it runs) for the current assignee. A reminder for the wrong
+   person or time is cancelled and its schedule deleted. Completing or
+   cancelling an item, turning reminders off, or deleting the meeting cancels
+   it. Description and progress-note edits leave it alone.
+2. The schedule invokes the `momentum_reminders` Lambda (`Reminders.py`) with
+   `{ "reminderId" }`. It re-checks the row, the item and the recipient's
+   preferences, and does nothing if the reminder was already handled.
+3. It publishes to the `meeting-momentum-<env>-reminders` SNS topic with a
+   `recipientId` message attribute. Every email subscription has the filter
+   policy `{"recipientId": ["<that user's id>"]}`, so SNS delivers the message
+   to the assignee's address only. Other users' subscriptions don't match.
+
+**Recorded status** (`reminders.status`, `error_message`, `sent_at`):
+
+| Status | Meaning |
+| --- | --- |
+| `scheduled` | The schedule exists; `scheduler_name` names it. |
+| `sent` | SNS accepted the message for delivery at `sent_at`. SNS does not report whether the email arrived or was read, so neither is claimed. |
+| `failed` | Scheduling or publishing failed, or the email wasn't confirmed or subscribed. `error_message` says which. |
+| `cancelled` | No longer needed; `error_message` says why. |
+
+**Confirmation.** SNS only delivers to confirmed email subscriptions. The
+profile page shows *Confirmation needed* until the user clicks the link in the
+"AWS Notification - Subscription Confirmation" email, and offers to resend it.
+A reminder for an unconfirmed address is recorded as `failed`, not `sent`. SNS
+allows one subscription per address on the topic, so two accounts can't share
+a notification email.
+
+**Near-term demo** (no waiting for a real deadline):
+
+1. On **Profile**, enter your email, turn on reminders, save, and click
+   *Confirm subscription* in the email from AWS Notifications.
+2. Create a meeting, add an action item assigned to **yourself**, due in about
+   10 minutes.
+3. The item shows *Email reminder: Scheduled for* about one minute from now.
+   The email arrives shortly after, and the item then shows *Sent to the email
+   service*.
+
+To demo the 24-hour path instead, deploy with a short lead time, for example
+`TF_VAR_reminder_lead_minutes=5`, and create an item due in 10 minutes.
 
 ## Test profile and permission behavior locally
 

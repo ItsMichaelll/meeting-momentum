@@ -81,6 +81,36 @@ variable "transcribe_vocabulary_name" {
   type        = string
 }
 
+variable "reminder_topic_arn" {
+  description = "SNS topic that delivers action-item reminder emails."
+  type        = string
+}
+
+variable "reminder_schedule_group" {
+  description = "EventBridge Scheduler group holding one schedule per reminder."
+  type        = string
+}
+
+variable "reminder_schedule_arn_pattern" {
+  description = "ARN pattern matching every schedule in the reminder group."
+  type        = string
+}
+
+variable "reminder_scheduler_role_arn" {
+  description = "Role reminder schedules use to invoke the sender."
+  type        = string
+}
+
+variable "reminder_lead_minutes" {
+  description = "How long before an action item's due time its reminder is sent."
+  type        = number
+}
+
+variable "site_url" {
+  description = "Website URL linked from reminder emails."
+  type        = string
+}
+
 variable "bedrock_model_id" {
   type = string
 }

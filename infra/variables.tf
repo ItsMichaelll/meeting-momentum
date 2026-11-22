@@ -58,3 +58,16 @@ variable "db_parameter_group_name" {
   type        = string
   default     = null
 }
+
+# Reminders (EventBridge Scheduler + SNS)
+
+variable "reminder_lead_minutes" {
+  description = "Minutes before an action item's due time that its reminder email is sent (UTC schedules). Items due sooner are reminded about a minute after saving."
+  type        = number
+  default     = 1440
+
+  validation {
+    condition     = var.reminder_lead_minutes >= 1 && var.reminder_lead_minutes <= 10080 && floor(var.reminder_lead_minutes) == var.reminder_lead_minutes
+    error_message = "Choose a whole number of minutes from 1 to 10080 (one week)."
+  }
+}

@@ -43,6 +43,7 @@ def main():
         shutil.copy2(
             backend / "TranscribeEvents.py", Path(staging) / "TranscribeEvents.py"
         )
+        shutil.copy2(backend / "Reminders.py", Path(staging) / "Reminders.py")
         shutil.copy2(backend / "db" / "schema.sql", Path(staging) / "schema.sql")
         shutil.copy2(backend / "db" / "seed.sql", Path(staging) / "seed.sql")
 

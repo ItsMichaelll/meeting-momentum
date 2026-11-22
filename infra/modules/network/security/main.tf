@@ -50,6 +50,39 @@ resource "aws_vpc_endpoint" "transcribe" {
   }
 }
 
+# The root module adds a rule allowing HTTPS from Lambda's security group.
+resource "aws_security_group" "reminders_endpoint" {
+  name_prefix = "${var.name}-reminders-"
+  description = "Allow Lambda to reach SNS and EventBridge Scheduler privately"
+  vpc_id      = var.vpc_id
+}
+
+data "aws_vpc_endpoint_service" "reminders" {
+  for_each     = toset(["sns", "scheduler"])
+  service      = each.key
+  service_type = "Interface"
+}
+
+# The API subscribes emails and creates reminder schedules; the reminder
+# sender publishes to SNS. Neither has internet access.
+resource "aws_vpc_endpoint" "reminders" {
+  for_each          = data.aws_vpc_endpoint_service.reminders
+  vpc_id            = var.vpc_id
+  service_name      = each.value.service_name
+  vpc_endpoint_type = "Interface"
+  # Only the subnets in Availability Zones the service is offered in.
+  subnet_ids = [
+    for index, id in var.subnet_ids : id
+    if contains(each.value.availability_zones, var.subnet_azs[index])
+  ]
+  security_group_ids  = [aws_security_group.reminders_endpoint.id]
+  private_dns_enabled = true
+
+  tags = {
+    Name = "${var.name}-${each.key}"
+  }
+}
+
 # Model generation runs in a separate Lambda. Both calls stay inside the VPC.
 resource "aws_security_group" "ai_endpoints" {
   name_prefix = "${var.name}-ai-"
