@@ -152,9 +152,12 @@ export function MeetingForm({
             <select
               id="meeting-status"
               value={status}
-              onChange={(event) =>
-                setStatus(event.target.value as MeetingStatus)
-              }
+              onChange={(event) => {
+                const next = event.target.value as MeetingStatus;
+                setStatus(next);
+                // Only completed meetings can have a recording.
+                if (next !== "completed") setRecording(null);
+              }}
             >
               <option value="scheduled">Scheduled</option>
               <option value="completed">Completed</option>
@@ -203,7 +206,7 @@ export function MeetingForm({
             placeholder="What will you cover?"
           />
         </div>
-        {allowRecording && (
+        {allowRecording && status === "completed" && (
           <div className="auth-field">
             <label htmlFor="meeting-recording">
               Recording <span className="meeting-optional">(optional)</span>

@@ -352,6 +352,69 @@ class ApiPermissionTests(unittest.TestCase):
         call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
         self.assertEqual(call["recordingStatus"], "failed")
 
+    def test_recordings_upload_only_to_completed_meetings(self):
+        storage = MagicMock()
+        body = {
+            "fileName": "Weekly sync.mp4",
+            "contentType": "video/mp4",
+            "sizeBytes": 1234,
+        }
+        path = f"/meetings/{MEETING}/recordings"
+        with (
+            patch.dict(os.environ, self.AWS_ENV),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            self.assertEqual(self.call("POST", path, body=body)[0], 409)
+            self.call("PATCH", f"/meetings/{MEETING}", body={"status": "cancelled"})
+            self.assertEqual(self.call("POST", path, body=body)[0], 409)
+        storage.generate_presigned_post.assert_not_called()
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 0)
+
+    def test_ended_video_call_allows_upload_and_transcription(self):
+        _, _, _, s3 = self.video_clients()
+        s3.generate_presigned_post.return_value = {
+            "url": "https://media.example/",
+            "fields": {"key": "k"},
+        }
+        s3.head_object.return_value = {"ContentLength": 1234}
+        transcriber = MagicMock()
+        path = f"/meetings/{MEETING}"
+        body = {
+            "fileName": "Call.mp4",
+            "contentType": "video/mp4",
+            "sizeBytes": 1234,
+        }
+        self.call("POST", f"{path}/video-call")
+        self.assertEqual(self.call("POST", f"{path}/recordings", body=body)[0], 409)
+        status, ended = self.call("DELETE", f"{path}/video-call")
+        self.assertEqual(status, 200)
+        self.assertEqual(ended["meeting"]["status"], "completed")
+        with patch.object(self.handler, "_transcribe", return_value=transcriber):
+            status, started = self.call("POST", f"{path}/recordings", body=body)
+            self.assertEqual(status, 201)
+            finish = f"{path}/recordings/{started['recordingId']}"
+            self.assertEqual(self.call("PATCH", finish)[0], 200)
+        transcriber.start_transcription_job.assert_called_once()
+
+    def test_chime_end_event_completes_only_scheduled_meetings(self):
+        self.video_clients()
+        path = f"/meetings/{MEETING}"
+        end_event = {
+            "source": "aws.chime",
+            "detail": {"eventType": "chime:MeetingEnded", "meetingId": "chime-meeting"},
+        }
+        self.call("POST", f"{path}/video-call")
+        self.video_events.lambda_handler(end_event, None)
+        self.assertEqual(self.call("GET", path)[1]["meeting"]["status"], "completed")
+        self.call("PATCH", path, body={"status": "cancelled"})
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE video_calls SET status = 'active', ended_at = NULL WHERE meeting_id = %s",
+                (MEETING,),
+            )
+        self.video_events.lambda_handler(end_event, None)
+        self.assertEqual(self.call("GET", path)[1]["meeting"]["status"], "cancelled")
+
     def test_deleting_meeting_ends_call_and_discards_late_recording(self):
         chime, _, transcribe, s3 = self.video_clients()
         path = f"/meetings/{MEETING}/video-call"
@@ -525,6 +588,10 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/meetings/{MEETING}")[0], 404)
 
     def start_upload(self, subject="owner", **overrides):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE meetings SET status = 'completed' WHERE id = %s", (MEETING,)
+            )
         body = {"fileName": "Weekly sync.mp4", "contentType": "video/mp4"}
         body["sizeBytes"] = 1234
         body.update(overrides)

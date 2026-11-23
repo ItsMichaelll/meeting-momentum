@@ -76,6 +76,12 @@ def _save_recording(cur, bucket, key, size):
 def _apply_chime_event(cur, detail):
     event_type = detail.get("eventType")
     if event_type == "chime:MeetingEnded":
+        # Ending a call updates its meeting, so lock in the API's order.
+        cur.execute(
+            """SELECT m.id FROM meetings m JOIN video_calls c ON c.meeting_id = m.id
+                WHERE c.chime_meeting_id = %s FOR UPDATE OF m""",
+            (detail.get("meetingId"),),
+        )
         cur.execute(
             "SELECT id FROM video_calls WHERE chime_meeting_id = %s AND status = 'active' FOR UPDATE",
             (detail.get("meetingId"),),

@@ -146,6 +146,12 @@ export function MeetingRecordings({
                 finishes.
               </span>
             </div>
+          ) : meeting.status !== "completed" ? (
+            <p className="auth-hint">
+              {meeting.status === "cancelled"
+                ? "Cancelled meetings can't have recordings uploaded."
+                : "You can upload a recording once this meeting is completed."}
+            </p>
           ) : (
             <div className="notes-actions">
               <span className="notes-saved" role="status" aria-atomic="true">

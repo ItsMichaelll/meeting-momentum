@@ -993,6 +993,8 @@ def _review_transcript(cur, event, meeting, transcript_id, user_id):
 
 
 def _start_recording_upload(cur, event, meeting, user_id):
+    if meeting["status"] != "completed":
+        raise ApiError(409, "Recordings can only be uploaded to completed meetings.")
     data = _body(event, {"fileName", "contentType", "sizeBytes"})
     name = _text(data.get("fileName"), "file name", maximum=255, required=True)
     if data.get("contentType") != "video/mp4" or not name.lower().endswith(".mp4"):
@@ -1282,6 +1284,14 @@ def _mark_video_call_ended(cur, call_id):
             WHERE id = %s AND status = 'active'""",
         (call_id,),
     )
+    if cur.rowcount:
+        # A finished call completes its meeting; a cancelled one stays cancelled.
+        cur.execute(
+            """UPDATE meetings m SET status = 'completed' FROM video_calls c
+                WHERE c.id = %s AND m.id = c.meeting_id AND m.status = 'scheduled'
+                    AND m.deletion_started_at IS NULL""",
+            (call_id,),
+        )
 
 
 def _video_unavailable(error):
@@ -1359,6 +1369,8 @@ def _end_video_call(cur, meeting, user_id):
             if _error_code(error) != "NotFoundException":
                 raise _video_unavailable(error) from None
         _mark_video_call_ended(cur, call["id"])
+        if meeting["status"] == "scheduled":
+            meeting["status"] = "completed"
     return _meeting_details(cur, meeting, user_id)
 
 
