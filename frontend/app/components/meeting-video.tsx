@@ -380,8 +380,11 @@ export function MeetingVideo({
         </div>
       )}
       {processing && (
-        <p className="meeting-record-meta" role="status">
-          Preparing the recording. It will appear under Recordings when ready.
+        <p className="meeting-record-meta status-with-spinner" role="status">
+          <span className="inline-spinner" aria-hidden="true" />
+          <span>
+            Preparing the recording. It will appear under Recordings when ready.
+          </span>
         </p>
       )}
       {call?.recordingStatus === "failed" && (

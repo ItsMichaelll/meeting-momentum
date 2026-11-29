@@ -85,9 +85,12 @@ export function RecordingTranscript({
   if (transcript.status !== "succeeded") {
     return (
       <div className="transcript">
-        <p className="transcript-status" role="status">
-          Transcribing… This usually takes a few minutes and updates
-          automatically.
+        <p className="transcript-status status-with-spinner" role="status">
+          <span className="inline-spinner" aria-hidden="true" />
+          <span>
+            Transcribing… This usually takes a few minutes and updates
+            automatically.
+          </span>
         </p>
         {/* Asks AWS directly in case the completion update was missed; it
             never starts a second transcription of a running job. */}
