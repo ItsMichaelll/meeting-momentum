@@ -4,14 +4,48 @@ type IconName =
   | "arrow"
   | "calendar"
   | "check"
+  | "chevron-left"
+  | "chevron-right"
+  | "moon"
+  | "more"
   | "summary"
   | "pencil"
   | "person"
   | "note"
+  | "sun"
   | "check-circle"
   | "close"
+  | "upload"
+  | "share"
+  | "search"
+  | "trash"
   | "refresh";
 const paths: Record<IconName, ReactNode> = {
+  more: (
+    <g fill="currentColor" stroke="none">
+      <circle cx="5" cy="12" r="1.8" />
+      <circle cx="12" cy="12" r="1.8" />
+      <circle cx="19" cy="12" r="1.8" />
+    </g>
+  ),
+  trash: <path d="M4 7h16m-10 4v6m4-6v6M9 7V4h6v3M6 7l1 13h10l1-13" />,
+  search: (
+    <>
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="m16 16 4 4" />
+    </>
+  ),
+  share: (
+    <>
+      <circle cx="18" cy="5" r="3" />
+      <circle cx="6" cy="12" r="3" />
+      <circle cx="18" cy="19" r="3" />
+      <path d="m8.7 10.5 6.6-4m-6.6 7 6.6 4" />
+    </>
+  ),
+  upload: (
+    <path d="M12 15V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+  ),
   pencil: (
     <>
       <path d="m4 20 4.5-1 12-12a2.5 2.5 0 0 0-3.5-3.5l-12 12L4 20Z" />
@@ -40,7 +74,16 @@ const paths: Record<IconName, ReactNode> = {
     </>
   ),
   close: <path d="m6 6 12 12M18 6 6 18" />,
+  "chevron-left": <path d="m15 5-7 7 7 7" />,
+  "chevron-right": <path d="m9 5 7 7-7 7" />,
   arrow: <path d="M4 12h15m-6-6 6 6-6 6" />,
+  sun: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+    </>
+  ),
+  moon: <path d="M20.9 13.4A9 9 0 0 1 10.6 3.1 9 9 0 1 0 20.9 13.4Z" />,
   calendar: (
     <>
       <rect x="3" y="5" width="18" height="16" rx="3" />

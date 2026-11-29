@@ -4,7 +4,6 @@ export function HeroArt() {
   return (
     <div className="hero-art" aria-hidden="true">
       <div className="art-orbit orbit-one" />
-      <div className="art-orbit orbit-two" />
       <svg className="art-star star-one" viewBox="0 0 44 44">
         <path
           d="M22 2c0 14-6 20-20 20 14 0 20 6 20 20 0-14 6-20 20-20C28 22 22 16 22 2Z"

@@ -15,6 +15,8 @@ import {
   stopVideoRecording,
   type MeetingDetails,
 } from "../lib/api";
+import type { ApplyMeetingPatch } from "../lib/meeting-changes";
+import { WorkStatus } from "./work-status";
 
 // Chime reports call changes to the backend, so the page checks for them.
 const CALL_REFRESH_MS = 10_000;
@@ -62,7 +64,7 @@ export function MeetingVideo({
   onChange,
 }: {
   meeting: MeetingDetails;
-  onChange: (meeting: MeetingDetails) => void;
+  onChange: ApplyMeetingPatch;
 }) {
   const [audioVideo, setAudioVideo] = useState<AudioVideoFacade | null>(null);
   const [tiles, setTiles] = useState<Tile[]>([]);
@@ -113,13 +115,32 @@ export function MeetingVideo({
     [release],
   );
 
+  // Apply only what a call changes, so other sections' edits are kept: the
+  // call itself, the meeting status, and a finished call recording.
+  const applyCall = useCallback(
+    (updated: MeetingDetails) =>
+      onChange((current) => {
+        const recordings = current.recordings ?? [];
+        const known = new Set(recordings.map((item) => item.id));
+        const added = (updated.recordings ?? []).filter(
+          (item) => !known.has(item.id),
+        );
+        return {
+          videoCall: updated.videoCall,
+          status: updated.status,
+          ...(added.length ? { recordings: [...recordings, ...added] } : {}),
+        };
+      }),
+    [onChange],
+  );
+
   const shouldRefresh = !meeting.deleting;
   useEffect(() => {
     if (!shouldRefresh) return;
     const controller = new AbortController();
     const timer = window.setInterval(() => {
       fetchMeeting(meeting.id, controller.signal)
-        .then((data) => onChange(data.meeting))
+        .then((data) => applyCall(data.meeting))
         // A missed refresh is retried on the next interval.
         .catch(() => undefined);
     }, CALL_REFRESH_MS);
@@ -127,7 +148,7 @@ export function MeetingVideo({
       window.clearInterval(timer);
       controller.abort();
     };
-  }, [shouldRefresh, meeting.id, onChange]);
+  }, [shouldRefresh, meeting.id, applyCall]);
 
   async function join() {
     setPending(true);
@@ -188,7 +209,7 @@ export function MeetingVideo({
       av.start();
       setAudioVideo(av);
       const latest = await fetchMeeting(meeting.id);
-      onChange(latest.meeting);
+      applyCall(latest.meeting);
     } catch (err) {
       await release();
       resetCall();
@@ -238,7 +259,7 @@ export function MeetingVideo({
     setError("");
     try {
       const data = await action();
-      onChange(data.meeting);
+      applyCall(data.meeting);
       return true;
     } catch (err) {
       setError(message(err, "We couldn't update the video call."));
@@ -380,12 +401,11 @@ export function MeetingVideo({
         </div>
       )}
       {processing && (
-        <p className="meeting-record-meta status-with-spinner" role="status">
-          <span className="inline-spinner" aria-hidden="true" />
-          <span>
-            Preparing the recording. It will appear under Recordings when ready.
-          </span>
-        </p>
+        <WorkStatus
+          kind="upload"
+          label="Preparing the call recording"
+          detail="It will appear under Recordings when it's ready, and transcription will start automatically."
+        />
       )}
       {call?.recordingStatus === "failed" && (
         <p className="meeting-record-meta" role="status">
