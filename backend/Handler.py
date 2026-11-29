@@ -1433,6 +1433,10 @@ def _start_video_recording(cur, meeting, user_id):
                     "MediaCapturePipelineSourceConfiguration": {
                         "MediaPipelineArn": capture["MediaPipelineArn"],
                         "ChimeSdkMeetingConfiguration": {
+                            # With AudioWithCompositedVideo, the capture writes
+                            # audio and video together under composited-video/,
+                            # so that is the artifact to join. Chime requires
+                            # Audio to be Enabled here.
                             "ArtifactsConfiguration": {
                                 "Audio": {"State": "Enabled"},
                                 "Video": disabled,
@@ -1440,7 +1444,7 @@ def _start_video_recording(cur, meeting, user_id):
                                 "DataChannel": disabled,
                                 "TranscriptionMessages": disabled,
                                 "MeetingEvents": disabled,
-                                "CompositedVideo": disabled,
+                                "CompositedVideo": {"State": "Enabled"},
                             }
                         },
                     },
