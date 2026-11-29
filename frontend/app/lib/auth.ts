@@ -1,6 +1,7 @@
 "use client";
 
 import { Amplify } from "aws-amplify";
+import { signOut } from "aws-amplify/auth";
 
 let configured: Promise<void> | undefined;
 
@@ -32,4 +33,34 @@ export function configureAuth() {
     });
   }
   return configured;
+}
+
+let signingOut = false;
+export const signOutStatusEvent = "sign-out-status";
+
+export async function endSession(uploading: boolean) {
+  if (signingOut) return false;
+  if (
+    uploading &&
+    !window.confirm(
+      "Signing out stops any upload still in progress. Recordings already saved stay in the meeting. Sign out?",
+    )
+  )
+    return false;
+  signingOut = true;
+  try {
+    window.dispatchEvent(
+      new CustomEvent(signOutStatusEvent, { detail: "pending" }),
+    );
+    await signOut();
+    window.dispatchEvent(
+      new CustomEvent("auth-change", { detail: "sign-out" }),
+    );
+    return true;
+  } finally {
+    signingOut = false;
+    window.dispatchEvent(
+      new CustomEvent(signOutStatusEvent, { detail: "finished" }),
+    );
+  }
 }

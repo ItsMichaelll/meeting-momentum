@@ -1,0 +1,94 @@
+.work-status {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.work-status-mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  inline-size: 42px;
+  block-size: 42px;
+  border-radius: 50%;
+  background: var(--blue-surface);
+  color: var(--blue-dark);
+}
+.work-status-mark[role="progressbar"]::after {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--blue-line);
+  border-block-start: 2px solid currentColor;
+  border-radius: inherit;
+  animation: work-status-orbit 1.9s cubic-bezier(0.5, 0.16, 0.38, 0.84) infinite;
+  content: "";
+}
+@keyframes work-status-orbit {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.work-status-content {
+  display: grid;
+  min-inline-size: 0;
+  gap: 3px;
+}
+.work-status-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  color: var(--ink);
+  font-size: 14px;
+}
+.work-status-heading > span {
+  color: var(--blue-dark);
+  font-variant-numeric: tabular-nums;
+}
+.work-status-content p {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.work-status-meter {
+  block-size: 7px;
+  margin-block-start: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--subtle);
+}
+.work-status-meter span {
+  display: block;
+  block-size: 100%;
+  border-radius: inherit;
+  background: var(--primary);
+  transform-origin: left center;
+  transition: transform 140ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .work-status-mark[role="progressbar"]::after {
+    animation: none;
+    border-width: 1px;
+  }
+  .work-status-meter span {
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .work-status,
+  .work-status-mark[role="progressbar"]::after {
+    border-color: CanvasText;
+  }
+  .work-status-meter {
+    border: 1px solid CanvasText;
+  }
+  .work-status-meter span {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+}

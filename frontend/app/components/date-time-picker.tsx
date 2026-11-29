@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { FieldError } from "./form-problem";
 import { Icon } from "./icons";
 import { CloseButton } from "./close-button";
 
@@ -28,6 +29,9 @@ type Props = {
   value: string;
   onChange: (value: string) => void;
   optional?: boolean;
+  error?: string;
+  describedBy?: string;
+  hint?: string;
 };
 
 export function DateTimePicker({
@@ -36,7 +40,11 @@ export function DateTimePicker({
   value,
   onChange,
   optional = false,
+  error: fieldError,
+  describedBy,
+  hint,
 }: Props) {
+  const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const focusRequested = useRef(false);
   const [open, setOpen] = useState(false);
@@ -54,7 +62,10 @@ export function DateTimePicker({
       dialog.current
         ?.querySelector<HTMLButtonElement>(`[data-day="${dayKey(cursor)}"]`)
         ?.focus();
-    } else if (!open && dialog.current?.open) dialog.current.close();
+    } else if (!open && dialog.current?.open) {
+      dialog.current.close();
+      trigger.current?.focus({ preventScroll: true });
+    }
   }, [open, cursor]);
 
   useEffect(() => {
@@ -171,6 +182,7 @@ export function DateTimePicker({
         {optional && <span className="meeting-optional"> (optional)</span>}
       </label>
       <button
+        ref={trigger}
         id={id}
         type="button"
         className={`date-picker-trigger${value ? " has-value" : ""}`}
@@ -178,19 +190,34 @@ export function DateTimePicker({
         aria-expanded={open}
         aria-controls={`${id}-dialog`}
         aria-labelledby={`${id}-label ${id}-value`}
-        aria-describedby="meeting-time-hint"
+        data-invalid={fieldError ? true : undefined}
+        aria-describedby={
+          [describedBy, fieldError && `${id}-error`, hint && `${id}-hint`]
+            .filter(Boolean)
+            .join(" ") || undefined
+        }
         onClick={begin}
       >
         <span id={`${id}-value`}>{display}</span>
         <Icon name="calendar" size={18} />
       </button>
+      <FieldError id={`${id}-error`} message={fieldError} />
+      {hint && (
+        <p id={`${id}-hint`} className="auth-hint field-suggestion">
+          {hint}
+        </p>
+      )}
       <dialog
         ref={dialog}
         id={`${id}-dialog`}
         className="date-picker-dialog"
         aria-labelledby={`${id}-heading`}
         aria-describedby={`${id}-help`}
-        onCancel={() => setOpen(false)}
+        onCancel={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setOpen(false);
+        }}
         onClose={() => setOpen(false)}
       >
         <div className="date-picker-heading">

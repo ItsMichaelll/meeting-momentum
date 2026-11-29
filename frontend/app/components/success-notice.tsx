@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import Link from "next/link";
 import { Icon } from "./icons";
 import { CloseButton } from "./close-button";
@@ -6,17 +7,21 @@ export function SuccessNotice({
   title,
   description,
   action,
+  actionRef,
   onDismiss,
+  ref,
   className = "",
 }: {
   title: string;
   description?: string;
   action?: { href: string; label: string };
+  actionRef?: Ref<HTMLAnchorElement>;
   onDismiss: () => void;
+  ref?: Ref<HTMLDivElement>;
   className?: string;
 }) {
   return (
-    <div className={`success-notice ${className}`}>
+    <div ref={ref} className={`success-notice ${className}`}>
       <div className="success-notice-copy" role="status">
         <span className="success-notice-icon">
           <Icon name="check" size={18} />
@@ -28,7 +33,11 @@ export function SuccessNotice({
       </div>
       <div className="success-notice-actions">
         {action && (
-          <Link className="button button-secondary" href={action.href}>
+          <Link
+            ref={actionRef}
+            className="button button-secondary"
+            href={action.href}
+          >
             {action.label}
             <Icon name="arrow" size={16} />
           </Link>

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { searchMeetings, type SearchResult } from "../lib/api";
 import { meetingUrl } from "../lib/meeting-links";
+import { Icon } from "./icons";
 
 const matchLabel = {
   meeting: "Meeting title",
@@ -15,21 +16,26 @@ const date = (value: string) =>
 
 type State =
   | { kind: "idle" }
-  | { kind: "loading" }
+  | { kind: "loading"; term: string }
   | { kind: "error"; term: string; message: string }
   | { kind: "done"; term: string; results: SearchResult[]; truncated: boolean };
 
 export function MeetingSearch() {
   const [query, setQuery] = useState("");
   const [state, setState] = useState<State>({ kind: "idle" });
+  const input = useRef<HTMLInputElement>(null);
   const controller = useRef<AbortController | null>(null);
+  const term = query.trim();
+  const pending = state.kind === "loading" && state.term === term;
+  const failure = state.kind === "error" && state.term === term ? state : null;
+  const canClear = query.length > 0 || state.kind !== "idle";
   useEffect(() => () => controller.current?.abort(), []);
 
   async function run(term: string) {
     controller.current?.abort();
     const abort = new AbortController();
     controller.current = abort;
-    setState({ kind: "loading" });
+    setState({ kind: "loading", term });
     try {
       const data = await searchMeetings(term, abort.signal);
       if (!abort.signal.aborted) setState({ kind: "done", term, ...data });
@@ -50,16 +56,26 @@ export function MeetingSearch() {
 
   function submit(event: React.FormEvent) {
     event.preventDefault();
-    const term = query.trim();
-    if (term) void run(term);
+    if (term && !pending) void run(term);
   }
 
   function clear() {
     controller.current?.abort();
     setQuery("");
     setState({ kind: "idle" });
+    input.current?.focus();
   }
 
+  let status = "";
+  if (state.kind === "loading") status = "Searching…";
+  if (state.kind === "done") {
+    const count = state.results.length;
+    if (!count)
+      status = `No meetings, decisions, or action items match “${state.term}”.`;
+    else if (state.truncated)
+      status = `Showing the first ${count} matches. Try a more specific search.`;
+    else status = `${count} ${count === 1 ? "match" : "matches"}`;
+  }
   return (
     <section
       className="meeting-search"
@@ -72,95 +88,93 @@ export function MeetingSearch() {
         <label className="visually-hidden" htmlFor="meeting-search-input">
           Search meeting titles, decisions, and action items
         </label>
-        <div className="meeting-search-input">
-          <svg
-            viewBox="0 0 24 24"
-            width="18"
-            height="18"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            aria-hidden="true"
-          >
-            <circle cx="10.5" cy="10.5" r="6.5" />
-            <path d="m16 16 4 4" strokeLinecap="round" />
-          </svg>
-          <input
-            id="meeting-search-input"
-            type="search"
-            value={query}
-            maxLength={100}
-            placeholder="Search titles, decisions, and action items"
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </div>
+        <input
+          ref={input}
+          id="meeting-search-input"
+          type="search"
+          value={query}
+          maxLength={100}
+          placeholder="Search meetings"
+          enterKeyHint="search"
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && canClear) {
+              event.preventDefault();
+              clear();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="meeting-search-clear"
+          aria-label="Clear search"
+          title="Clear search"
+          hidden={!canClear}
+          onClick={clear}
+        >
+          <Icon name="close" size={18} />
+        </button>
         <button
           type="submit"
-          className="button button-primary"
-          disabled={!query.trim() || state.kind === "loading"}
+          className="meeting-search-submit"
+          aria-label="Search"
+          title="Search"
+          disabled={!term}
+          aria-disabled={pending || undefined}
         >
-          {state.kind === "loading" ? "Searching…" : "Search"}
+          <Icon name="search" size={19} />
         </button>
-        {state.kind !== "idle" && (
-          <button type="button" className="button button-quiet" onClick={clear}>
-            Clear
-          </button>
-        )}
       </form>
 
-      <div aria-live="polite">
-        {state.kind === "error" && (
-          <div className="auth-alert meeting-search-error">
-            <p role="alert">{state.message}</p>
-            <button
-              type="button"
-              className="meeting-search-retry"
-              onClick={() => {
-                setQuery(state.term);
-                void run(state.term);
-              }}
+      <p
+        role="status"
+        className={
+          state.kind === "done" && state.results.length === 0
+            ? "meetings-placeholder meeting-search-state"
+            : "meeting-record-meta"
+        }
+      >
+        {status}
+      </p>
+      {failure && (
+        <div className="auth-alert meeting-search-error">
+          <p role="alert">{failure.message}</p>
+          <button
+            type="button"
+            className="meeting-search-retry"
+            onClick={() => {
+              input.current?.focus();
+              void run(failure.term);
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {state.kind === "done" && state.results.length > 0 && (
+        <ul className="meeting-record-list meeting-search-results">
+          {state.results.map((result) => (
+            <li
+              key={`${result.matchType}-${result.itemId ?? result.meetingId}`}
             >
-              Retry
-            </button>
-          </div>
-        )}
-        {state.kind === "done" && state.results.length === 0 && (
-          <p className="meetings-placeholder meeting-search-state">
-            No meetings, decisions, or action items match “{state.term}”.
-          </p>
-        )}
-        {state.kind === "done" && state.results.length > 0 && (
-          <>
-            <p className="meeting-record-meta">
-              {state.truncated
-                ? `Showing the first ${state.results.length} matches. Try a more specific search.`
-                : `${state.results.length} ${state.results.length === 1 ? "match" : "matches"}`}
-            </p>
-            <ul className="meeting-record-list meeting-search-results">
-              {state.results.map((result) => (
-                <li
-                  key={`${result.matchType}-${result.itemId ?? result.meetingId}`}
-                >
-                  <Link href={meetingUrl(result.meetingId)}>
-                    <div className="meeting-search-result-title">
-                      <strong>{result.title}</strong>
-                      <span className="meeting-status">
-                        {matchLabel[result.matchType]}
-                      </span>
-                    </div>
-                    <span className="meeting-record-meta">
-                      {date(result.startsAt)}
-                    </span>
-                    {result.matchType !== "meeting" && (
-                      <p className="meeting-text">{result.text}</p>
-                    )}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-      </div>
+              <Link href={meetingUrl(result.meetingId)}>
+                <div className="meeting-search-result-title">
+                  <strong>{result.title}</strong>
+                  <span className="meeting-status">
+                    {matchLabel[result.matchType]}
+                  </span>
+                </div>
+                <span className="meeting-record-meta">
+                  {date(result.startsAt)}
+                </span>
+                {result.matchType !== "meeting" && (
+                  <p className="meeting-text">{result.text}</p>
+                )}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
