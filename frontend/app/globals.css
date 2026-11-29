@@ -127,7 +127,7 @@ svg {
 .wordmark-art {
   display: block;
   block-size: 52px;
-  aspect-ratio: 119.924 / 40;
+  aspect-ratio: 120.6185 / 40;
   background: var(--brand-lockup) left center / contain no-repeat;
 }
 @media (hover: hover) {
