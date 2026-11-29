@@ -10,7 +10,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   endVideoCall,
   fetchMeeting,
-  finalizeVideoRecording,
   joinVideoCall,
   startVideoRecording,
   stopVideoRecording,
@@ -82,13 +81,11 @@ export function MeetingVideo({
   const call = meeting.videoCall ?? null;
   const live = call?.active === true;
   const recording = live && call?.recordingStatus === "recording";
-  const setupPending = call?.recordingSetupPending === true;
-  const processing = call?.recordingStatus === "processing" && !setupPending;
+  const setupPending = recording && call?.recordingSetupPending === true;
+  const processing = call?.recordingStatus === "processing";
   const canManage = meeting.canManage && !meeting.deleting;
   const canStartRecording =
-    canManage &&
-    (call?.recordingStatus === "none" || (recording && setupPending));
-  const pendingFinalizations = meeting.pendingRecordingFinalizations ?? [];
+    canManage && (call?.recordingStatus === "none" || setupPending);
 
   const release = useCallback(async () => {
     joinAttempt.current?.abort();
@@ -359,6 +356,7 @@ export function MeetingVideo({
                   void runOwnerAction(() => startVideoRecording(meeting.id))
                 }
               >
+                {/* Both labels send the same POST. A retry uses the saved capture. */}
                 {setupPending ? "Retry recording setup" : "Start recording"}
               </button>
             )}
@@ -417,33 +415,6 @@ export function MeetingVideo({
               The meeting owner hasn&apos;t started a video call.
             </p>
           )}
-        </div>
-      )}
-      {setupPending && !recording && (
-        <p className="meeting-record-meta" role="status">
-          The recording still needs to be finalized.
-        </p>
-      )}
-      {canManage && pendingFinalizations.length > 0 && (
-        <div className="video-controls">
-          {pendingFinalizations.map(({ id, createdAt }) => (
-            <button
-              key={id}
-              type="button"
-              className="button button-secondary"
-              disabled={pending}
-              onClick={() =>
-                void runOwnerAction(() =>
-                  finalizeVideoRecording(meeting.id, id),
-                )
-              }
-            >
-              Finalize recording
-              {pendingFinalizations.length > 1 || id !== call?.id
-                ? ` (${new Date(createdAt).toLocaleString()})`
-                : ""}
-            </button>
-          ))}
         </div>
       )}
       {processing && (

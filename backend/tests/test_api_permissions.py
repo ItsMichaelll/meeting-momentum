@@ -390,7 +390,6 @@ class ApiPermissionTests(unittest.TestCase):
             self.call("POST", recording_path)
         call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
         self.assertTrue(call["recordingSetupPending"])
-        self.assertEqual(self.call("POST", f"{path}/finalize/{call_id}")[0], 409)
 
         # A later request can also lose its response from Chime.
         concatenate.side_effect = ReadTimeoutError(endpoint_url="https://chime.test")
@@ -416,12 +415,11 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(meeting["videoCall"]["recordingStatus"], "ready")
         self.assertEqual(len(meeting["recordings"]), 1)
 
-    def test_recording_can_be_finalized_after_stop(self):
-        _, pipelines, transcribe, _ = self.video_clients()
+    def test_recording_setup_cannot_resume_after_stop(self):
+        _, pipelines, _, _ = self.video_clients()
         path = f"/meetings/{MEETING}/video-call"
         recording_path = f"{path}/recording"
-        call_id = self.call("POST", path)[1]["callId"]
-        finalize_path = f"{path}/finalize/{call_id}"
+        self.call("POST", path)
         start_capture = self.handler._start_video_capture
 
         def capture_then_stop(*args):
@@ -440,72 +438,6 @@ class ApiPermissionTests(unittest.TestCase):
             self.assertEqual(self.call("POST", recording_path)[0], 409)
         self.assertEqual(self.call("POST", recording_path)[0], 409)
         pipelines.create_media_concatenation_pipeline.assert_not_called()
-
-        status, data = self.call("POST", finalize_path)
-        self.assertEqual(status, 200)
-        meeting = data["meeting"]
-        self.assertTrue(meeting["videoCall"]["active"])
-        self.assertEqual(meeting["videoCall"]["recordingStatus"], "processing")
-        self.assertEqual(meeting["pendingRecordingFinalizations"], [])
-        self.assertEqual(self.call("POST", finalize_path)[0], 200)
-        pipelines.create_media_capture_pipeline.assert_called_once()
-        pipelines.create_media_concatenation_pipeline.assert_called_once()
-        pipelines.delete_media_capture_pipeline.assert_called_once()
-        self.video_events.lambda_handler(self.recording_event(call_id), None)
-        transcribe.start_transcription_job.assert_called_once()
-        self.assertEqual(self.call("POST", finalize_path)[0], 200)
-        pipelines.create_media_concatenation_pipeline.assert_called_once()
-
-    def test_ended_call_recording_can_be_finalized_after_new_call_starts(self):
-        from botocore.exceptions import ReadTimeoutError
-
-        chime, pipelines, transcribe, _ = self.video_clients()
-        meeting_path = f"/meetings/{MEETING}"
-        call_path = f"{meeting_path}/video-call"
-        recording_path = f"{call_path}/recording"
-        call_id = self.call("POST", call_path)[1]["callId"]
-        finalize_path = f"{call_path}/finalize/{call_id}"
-
-        concatenate = pipelines.create_media_concatenation_pipeline
-        create_concatenation = concatenate.side_effect
-        concatenate.side_effect = ReadTimeoutError(endpoint_url="https://chime.test")
-        self.assertEqual(self.call("POST", recording_path)[0], 503)
-        status, ended = self.call("DELETE", call_path)
-        self.assertEqual(status, 200)
-        self.assertFalse(ended["meeting"]["videoCall"]["active"])
-        self.assertTrue(ended["meeting"]["videoCall"]["recordingSetupPending"])
-
-        chime.create_meeting.side_effect = None
-        chime.create_meeting.return_value = {
-            "Meeting": {
-                "MeetingId": "next-chime-meeting",
-                "MeetingArn": "arn:aws:chime:us-east-1:111111111111:meeting/next",
-            }
-        }
-        next_call_id = self.call("POST", call_path)[1]["callId"]
-        meeting = self.call("GET", meeting_path)[1]["meeting"]
-        self.assertEqual(meeting["videoCall"]["id"], next_call_id)
-        self.assertEqual(
-            [entry["id"] for entry in meeting["pendingRecordingFinalizations"]],
-            [call_id],
-        )
-
-        self.assertEqual(self.call("POST", finalize_path, "member")[0], 403)
-        other_finalize = f"/meetings/{OTHER_MEETING}/video-call/finalize/{call_id}"
-        self.assertEqual(self.call("POST", other_finalize, "other-owner")[0], 404)
-        concatenate.side_effect = create_concatenation
-        status, data = self.call("POST", finalize_path)
-        self.assertEqual(status, 200)
-        meeting = data["meeting"]
-        self.assertEqual(meeting["videoCall"]["id"], next_call_id)
-        self.assertEqual(meeting["videoCall"]["recordingStatus"], "none")
-        self.assertEqual(meeting["pendingRecordingFinalizations"], [])
-        self.assertEqual(concatenate.call_args_list[0], concatenate.call_args_list[1])
-        self.assertEqual(concatenate.call_args.kwargs["ClientRequestToken"], call_id)
-        pipelines.create_media_capture_pipeline.assert_called_once()
-        pipelines.delete_media_capture_pipeline.assert_not_called()
-        self.video_events.lambda_handler(self.recording_event(call_id), None)
-        transcribe.start_transcription_job.assert_called_once()
 
     def test_chime_events_settle_calls_and_failed_recordings(self):
         self.video_clients()

@@ -140,7 +140,6 @@ export type MeetingDetails = MeetingSummary & {
   actionItems: ActionItem[];
   // The newest video call. Absent when the deployed API predates video calls.
   videoCall?: VideoCall | null;
-  pendingRecordingFinalizations?: { id: string; createdAt: string }[];
   // Absent when the deployed API predates recording uploads.
   recordings?: Recording[];
   summaries?: MeetingSummaryDraft[];
@@ -279,16 +278,6 @@ export function stopVideoRecording(
   meetingId: string,
 ): Promise<{ meeting: MeetingDetails }> {
   return request(`${videoCallPath(meetingId)}/recording`, { method: "DELETE" });
-}
-
-export function finalizeVideoRecording(
-  meetingId: string,
-  callId: string,
-): Promise<{ meeting: MeetingDetails }> {
-  return request(
-    `${videoCallPath(meetingId)}/finalize/${encodeURIComponent(callId)}`,
-    { method: "POST" },
-  );
 }
 
 export const MAX_DECISION_LENGTH = 2000;

@@ -26,7 +26,6 @@ locals {
     "${var.rest_api_path}/{meetingId}/action-item-drafts/{draftId}"    = ["patch"]
     "${var.rest_api_path}/{meetingId}/video-call"                      = ["post", "delete"]
     "${var.rest_api_path}/{meetingId}/video-call/recording"            = ["post", "delete"]
-    "${var.rest_api_path}/{meetingId}/video-call/finalize/{callId}"    = ["post"]
     "/profile"                                                         = ["get", "patch"]
     "/users"                                                           = ["get"]
     "/action-items"                                                    = ["get"]

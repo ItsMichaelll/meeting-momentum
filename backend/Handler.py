@@ -727,36 +727,21 @@ def _meeting_details(cur, meeting, user_id):
     for recording in recordings:
         recording["transcript"] = transcripts.get(str(recording["id"]))
     meeting["recordings"] = recordings
-    # Time out the wait for an MP4 once assembly has been requested. A
+    # A recording that never arrives must not show as processing forever. A
     # late file still completes it through the recording event.
     cur.execute(
-        """WITH calls AS (
-                SELECT id, created_at, (status = 'active') AS active,
-                    recording_status, updated_at,
-                    (recording_status IN ('recording', 'processing')
-                        AND capture_pipeline_arn IS NOT NULL
-                        AND concatenation_pipeline_id IS NULL) AS "recordingSetupPending"
-                FROM video_calls WHERE meeting_id = %s
-            )
-            SELECT id, active, created_at AS "createdAt", "recordingSetupPending",
+        """SELECT id, (status = 'active') AS active,
                 CASE WHEN recording_status = 'processing'
-                    AND NOT "recordingSetupPending"
                     AND updated_at < now() - interval '2 hours' THEN 'failed'
-                    ELSE recording_status END AS "recordingStatus"
-            FROM calls
-            WHERE "recordingSetupPending"
-                OR id = (SELECT id FROM calls ORDER BY created_at DESC, id DESC LIMIT 1)
-            ORDER BY created_at DESC, id DESC""",
+                    ELSE recording_status END AS "recordingStatus",
+                (status = 'active' AND recording_status = 'recording'
+                    AND concatenation_pipeline_id IS NULL) AS "recordingSetupPending"
+            FROM video_calls WHERE meeting_id = %s
+            ORDER BY created_at DESC, id DESC LIMIT 1""",
         (meeting["id"],),
     )
-    video_calls = cur.fetchall()
-    meeting["videoCall"] = dict(video_calls[0]) if video_calls else None
-    if meeting["canManage"]:
-        meeting["pendingRecordingFinalizations"] = [
-            {"id": call["id"], "createdAt": call["createdAt"]}
-            for call in video_calls
-            if call["recordingSetupPending"] and call["recordingStatus"] == "processing"
-        ]
+    video_call = cur.fetchone()
+    meeting["videoCall"] = dict(video_call) if video_call else None
     meeting["summaries"] = _meeting_summaries(
         cur, meeting["id"], user_id == meeting["ownerId"]
     )
@@ -1447,7 +1432,7 @@ def _end_video_call(cur, meeting, user_id):
 
 def _start_video_capture(cur, call, sink_arn):
     try:
-        # The call ID makes a retried request return the same pipeline.
+        # Chime may start saving chunks even if the response to the below is lost. Reusing the call ID as the request token lets a retry find that same capture.
         capture = _media_pipelines().create_media_capture_pipeline(
             SourceType="ChimeSdkMeeting",
             SourceArn=call["chime_meeting_arn"],
@@ -1476,6 +1461,8 @@ def _start_video_capture(cur, call, sink_arn):
             capture_pipeline_id = %s, capture_pipeline_arn = %s WHERE id = %s""",
         (capture["MediaPipelineId"], capture["MediaPipelineArn"], call["id"]),
     )
+    # Save the capture before requesting MP4 assembly so a timeout between
+    # the two Chime requests leaves enough information to retry setup.
     cur.connection.commit()
 
 
@@ -1484,14 +1471,16 @@ def _start_video_recording(cur, meeting, user_id):
     if not call:
         raise ApiError(409, "Start the video call before recording it.")
     call_id = call["id"]
+    bucket = os.environ["MEDIA_BUCKET"]
+    path = f"{meeting['id']}/{call_id}"
+    # Start recording and Retry recording setup send the same POST. If capture
+    # is saved but assembly is pending, this only requests MP4 assembly.
     if call["recording_status"] == "none":
-        bucket = os.environ["MEDIA_BUCKET"]
-        path = f"{meeting['id']}/{call_id}"
         _start_video_capture(
             cur, call, f"arn:aws:s3:::{bucket}/{VIDEO_CAPTURE_PREFIX}/{path}"
         )
-        # Capture is durable across a timeout. The commit released the locks,
-        # so reacquire them and check whether someone stopped or ended the call.
+        # Reacquire the locks released by the commit and check whether someone
+        # stopped capture or ended the call.
         meeting = _meeting(
             cur, meeting["id"], user_id, owner_only=True, lock=True, editing=True
         )
@@ -1500,34 +1489,13 @@ def _start_video_recording(cur, meeting, user_id):
             raise ApiError(409, "The video call has ended.")
     if call["recording_status"] != "recording":
         raise ApiError(409, "This video call has already been recorded.")
-    return _finalize_video_recording(cur, meeting, user_id, call)
-
-
-def _finalize_stopped_video_recording(cur, meeting, user_id, call_id):
-    cur.execute(
-        "SELECT * FROM video_calls WHERE meeting_id = %s AND id = %s FOR UPDATE",
-        (meeting["id"], call_id),
-    )
-    call = cur.fetchone()
-    if not call:
-        raise ApiError(404, "Video call not found.")
-    if call["recording_status"] == "ready":
-        return _meeting_details(cur, meeting, user_id)
-    if call["recording_status"] != "processing" or not call["capture_pipeline_arn"]:
-        raise ApiError(409, "This recording cannot be finalized.")
-    return _finalize_video_recording(cur, meeting, user_id, call)
-
-
-def _finalize_video_recording(cur, meeting, user_id, call):
     if call["concatenation_pipeline_id"]:
         return _meeting_details(cur, meeting, user_id)
 
-    bucket = os.environ["MEDIA_BUCKET"]
-    call_id = call["id"]
-    path = f"{meeting['id']}/{call_id}"
     disabled = {"State": "Disabled"}
     try:
-        # Waits for the capture to stop, then joins its chunks into one MP4.
+        # Assembly runs after capture stops. Reuse the request token in case
+        # Chime accepted an earlier setup request whose response was lost.
         concatenation = _media_pipelines().create_media_concatenation_pipeline(
             ClientRequestToken=str(call_id),
             Sources=[
@@ -1568,18 +1536,17 @@ def _finalize_video_recording(cur, meeting, user_id, call):
             "ForbiddenException",
             "UnauthorizedClientException",
         ):
-            # A lost response may still have created the pipeline. Retry its token.
+            # Leave capture running so the owner can retry assembly setup.
             raise _video_unavailable(error) from None
         # Chime rejected setup. Keep Stop recording available if cleanup fails.
-        if call["recording_status"] == "recording":
-            try:
-                _media_pipelines().delete_media_capture_pipeline(
-                    MediaPipelineId=call["capture_pipeline_id"]
-                )
-            except (ClientError, BotoCoreError) as cleanup:
-                if _error_code(cleanup) != "NotFoundException":
-                    logger.warning("Capture cleanup failed (%s)", _error_code(cleanup))
-                    raise _video_unavailable(error) from None
+        try:
+            _media_pipelines().delete_media_capture_pipeline(
+                MediaPipelineId=call["capture_pipeline_id"]
+            )
+        except (ClientError, BotoCoreError) as cleanup:
+            if _error_code(cleanup) != "NotFoundException":
+                logger.warning("Capture cleanup failed (%s)", _error_code(cleanup))
+                raise _video_unavailable(error) from None
         cur.execute(
             "UPDATE video_calls SET recording_status = 'failed' WHERE id = %s",
             (call["id"],),
@@ -2122,15 +2089,6 @@ def _dispatch(cur, event, method, path, profile):
                 cur, match[1], user_id, owner_only=True, lock=True, editing=True
             )
             return _retry_transcription(cur, meeting, match[2], user_id)
-    elif (
-        match := re.fullmatch(r"/meetings/([^/]+)/video-call/finalize/([^/]+)", path)
-    ) and method == "POST":
-        meeting = _meeting(
-            cur, match[1], user_id, owner_only=True, lock=True, editing=True
-        )
-        return _finalize_stopped_video_recording(
-            cur, meeting, user_id, _uuid(match[2])
-        )
     elif match := re.fullmatch(r"/meetings/([^/]+)/video-call(/recording)?", path):
         if method in ("POST", "DELETE"):
             # Any participant may join; only the owner controls the call itself.
