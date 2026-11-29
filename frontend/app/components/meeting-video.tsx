@@ -72,6 +72,7 @@ export function MeetingVideo({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const joinAttempt = useRef<AbortController | null>(null);
   const session = useRef<{
     audioVideo: AudioVideoFacade;
     observer: AudioVideoObserver;
@@ -87,6 +88,8 @@ export function MeetingVideo({
     canManage && (call?.recordingStatus === "none" || setupPending);
 
   const release = useCallback(async () => {
+    joinAttempt.current?.abort();
+    joinAttempt.current = null;
     const current = session.current;
     if (!current) return;
     session.current = null;
@@ -106,6 +109,7 @@ export function MeetingVideo({
     setMuted(false);
     setHasMic(true);
     setCameraOn(false);
+    setPending(false);
   }, []);
 
   // Leaving the page must turn the camera and microphone off.
@@ -133,12 +137,18 @@ export function MeetingVideo({
   }, [shouldRefresh, meeting.id, onChange]);
 
   async function join() {
+    if (joinAttempt.current) return;
+    const attempt = new AbortController();
+    joinAttempt.current = attempt;
+    const { signal } = attempt;
     setPending(true);
     setError("");
     setNotice("");
     try {
       const data = await joinVideoCall(meeting.id);
+      if (signal.aborted) return;
       const sdk = await import("amazon-chime-sdk-js");
+      if (signal.aborted) return;
       const logger = new sdk.ConsoleLogger("video-call", sdk.LogLevel.ERROR);
       const devices = new sdk.DefaultDeviceController(logger);
       const configuration = new sdk.MeetingSessionConfiguration(
@@ -153,7 +163,8 @@ export function MeetingVideo({
       const av = meetingSession.audioVideo;
       const observer: AudioVideoObserver = {
         videoTileDidUpdate(state: VideoTileState) {
-          if (state.tileId === null || state.isContent) return;
+          if (signal.aborted || state.tileId === null || state.isContent)
+            return;
           if (!state.localTile && !state.boundAttendeeId) return;
           const tile: Tile = {
             id: state.tileId,
@@ -166,6 +177,7 @@ export function MeetingVideo({
           ]);
         },
         videoTileWasRemoved(tileId: number) {
+          if (signal.aborted) return;
           setTiles((current) => current.filter((item) => item.id !== tileId));
         },
         audioVideoDidStop(status: MeetingSessionStatus) {
@@ -181,28 +193,39 @@ export function MeetingVideo({
       av.addObserver(observer);
       session.current = { audioVideo: av, observer };
       try {
-        await av.startAudioInput(await requestDevice("audio"));
+        const device = await requestDevice("audio");
+        if (signal.aborted) return;
+        await av.startAudioInput(device);
       } catch {
         // People without a microphone can still watch and listen.
-        setHasMic(false);
-        setNotice("Joined without a microphone.");
+        if (!signal.aborted) {
+          setHasMic(false);
+          setNotice("Joined without a microphone.");
+        }
+      }
+      if (signal.aborted) {
+        // An input that finished starting after release still needs to stop.
+        await av.stopAudioInput();
+        return;
       }
       if (audio.current) await av.bindAudioElement(audio.current);
+      if (signal.aborted) return;
       av.start();
       setAudioVideo(av);
       const latest = await fetchMeeting(meeting.id);
-      onChange(latest.meeting);
+      if (!signal.aborted) onChange(latest.meeting);
     } catch (err) {
-      await release();
+      if (signal.aborted) return;
+      void release();
       resetCall();
       setError(message(err, "We couldn't join the video call."));
     } finally {
-      setPending(false);
+      if (!signal.aborted) setPending(false);
     }
   }
 
-  async function leave() {
-    await release();
+  function leave() {
+    void release();
     resetCall();
   }
 
@@ -214,23 +237,32 @@ export function MeetingVideo({
   }
 
   async function toggleCamera() {
-    if (!audioVideo) return;
+    const signal = joinAttempt.current?.signal;
+    if (!audioVideo || session.current?.audioVideo !== audioVideo || !signal)
+      return;
     setPending(true);
     setError("");
     try {
       if (cameraOn) {
         audioVideo.stopLocalVideoTile();
         await audioVideo.stopVideoInput();
-        setCameraOn(false);
+        if (!signal.aborted) setCameraOn(false);
       } else {
-        await audioVideo.startVideoInput(await requestDevice("video"));
+        const device = await requestDevice("video");
+        if (signal.aborted) return;
+        await audioVideo.startVideoInput(device);
+        if (signal.aborted) {
+          await audioVideo.stopVideoInput();
+          return;
+        }
         audioVideo.startLocalVideoTile();
         setCameraOn(true);
       }
     } catch (err) {
-      setError(message(err, "We couldn't use your camera."));
+      if (!signal.aborted)
+        setError(message(err, "We couldn't use your camera."));
     } finally {
-      setPending(false);
+      if (!signal.aborted) setPending(false);
     }
   }
 
@@ -342,7 +374,7 @@ export function MeetingVideo({
             <button
               type="button"
               className="button button-secondary"
-              onClick={() => void leave()}
+              onClick={leave}
             >
               Leave
             </button>
