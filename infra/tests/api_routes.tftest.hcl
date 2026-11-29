@@ -21,6 +21,11 @@ run "application_routes_require_cognito" {
   }
 
   assert {
+    condition     = can(jsondecode(aws_api_gateway_rest_api.this.body).paths["/meetings/{meetingId}/video-call/finalize/{callId}"].post)
+    error_message = "Stopped video recordings must have a dedicated finalization route."
+  }
+
+  assert {
     condition = alltrue(flatten([
       for path, definition in jsondecode(aws_api_gateway_rest_api.this.body).paths : [
         for method, operation in definition : try(length(operation.security) == 1 && length(operation.security[0].Cognito) == 0, false)
