@@ -80,8 +80,11 @@ export function MeetingVideo({
   const call = meeting.videoCall ?? null;
   const live = call?.active === true;
   const recording = live && call?.recordingStatus === "recording";
+  const setupPending = recording && call?.recordingSetupPending === true;
   const processing = call?.recordingStatus === "processing";
   const canManage = meeting.canManage && !meeting.deleting;
+  const canStartRecording =
+    canManage && (call?.recordingStatus === "none" || setupPending);
 
   const release = useCallback(async () => {
     const current = session.current;
@@ -272,7 +275,9 @@ export function MeetingVideo({
       <audio ref={audio} />
       {recording && (
         <p className="video-recording" role="status">
-          This call is being recorded and will be transcribed.
+          {setupPending
+            ? "This call is being recorded. Recording setup is still pending."
+            : "This call is being recorded and will be transcribed."}
         </p>
       )}
       {audioVideo ? (
@@ -310,7 +315,7 @@ export function MeetingVideo({
             >
               {cameraOn ? "Turn camera off" : "Turn camera on"}
             </button>
-            {canManage && call?.recordingStatus === "none" && (
+            {canStartRecording && (
               <button
                 type="button"
                 className="button button-secondary"
@@ -319,7 +324,7 @@ export function MeetingVideo({
                   void runOwnerAction(() => startVideoRecording(meeting.id))
                 }
               >
-                Start recording
+                {setupPending ? "Retry recording setup" : "Start recording"}
               </button>
             )}
             {canManage && recording && (

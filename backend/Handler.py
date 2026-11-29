@@ -611,9 +611,13 @@ def _participant_ids(cur, value, owner_id):
 
 def _set_participants(cur, meeting_id, participant_ids):
     cur.execute(
-        "DELETE FROM meeting_participants WHERE meeting_id = %s AND NOT (user_id = ANY(%s::uuid[]))",
+        """DELETE FROM meeting_participants
+            WHERE meeting_id = %s AND NOT (user_id = ANY(%s::uuid[]))
+            RETURNING user_id""",
         (meeting_id, participant_ids),
     )
+    removed_ids = frozenset(str(row["user_id"]) for row in cur.fetchall())
+    _revoke_video_attendees(cur, meeting_id, removed_ids)
     cur.execute(
         """INSERT INTO meeting_participants (meeting_id, user_id)
             SELECT %s, unnest(%s::uuid[]) ON CONFLICT DO NOTHING""",
@@ -729,7 +733,9 @@ def _meeting_details(cur, meeting, user_id):
         """SELECT id, (status = 'active') AS active,
                 CASE WHEN recording_status = 'processing'
                     AND updated_at < now() - interval '2 hours' THEN 'failed'
-                    ELSE recording_status END AS "recordingStatus"
+                    ELSE recording_status END AS "recordingStatus",
+                (status = 'active' AND recording_status = 'recording'
+                    AND concatenation_pipeline_id IS NULL) AS "recordingSetupPending"
             FROM video_calls WHERE meeting_id = %s
             ORDER BY created_at DESC, id DESC LIMIT 1""",
         (meeting["id"],),
@@ -1143,6 +1149,7 @@ def _participants(cur, event, method, meeting, user_id=None):
             "DELETE FROM meeting_participants WHERE meeting_id = %s AND user_id = %s",
             (meeting["id"], user_id),
         )
+        _revoke_video_attendees(cur, meeting["id"], frozenset((user_id,)))
     return response(200, {"message": "Participants updated."})
 
 
@@ -1308,7 +1315,47 @@ def _video_unavailable(error):
     return ApiError(503, VIDEO_UNAVAILABLE)
 
 
+def _chime_attendees(chime, meeting_id):
+    page_args = {}
+    while True:
+        page = chime.list_attendees(MeetingId=meeting_id, MaxResults=100, **page_args)
+        yield from page.get("Attendees", ())
+        if not (token := page.get("NextToken")):
+            return
+        page_args = {"NextToken": token}
+
+
+def _revoke_video_attendees(cur, meeting_id, removed_ids):
+    if not removed_ids or not (call := _active_video_call(cur, meeting_id)):
+        return
+
+    chime_id = call["chime_meeting_id"]
+    try:
+        chime = _chime()
+        # Read all pages before deleting so the attendee list stays stable.
+        attendee_ids = tuple(
+            attendee["AttendeeId"]
+            for attendee in _chime_attendees(chime, chime_id)
+            if attendee["ExternalUserId"] in removed_ids
+        )
+    except (ClientError, BotoCoreError) as error:
+        if _error_code(error) == "NotFoundException":
+            return
+        raise _video_unavailable(error) from None
+
+    for attendee_id in attendee_ids:
+        try:
+            chime.delete_attendee(MeetingId=chime_id, AttendeeId=attendee_id)
+        except (ClientError, BotoCoreError) as error:
+            if _error_code(error) != "NotFoundException":
+                raise _video_unavailable(error) from None
+
+
 def _join_video_call(cur, meeting, user_id):
+    if not meeting["canManage"]:
+        # The locking SELECT may have started before a concurrent removal.
+        # Check membership again with a fresh snapshot while holding the lock.
+        _meeting(cur, meeting["id"], user_id, editing=True)
     call = _active_video_call(cur, meeting["id"])
     chime_meeting = None
     try:
@@ -1383,22 +1430,14 @@ def _end_video_call(cur, meeting, user_id):
     return _meeting_details(cur, meeting, user_id)
 
 
-def _start_video_recording(cur, meeting, user_id):
-    call = _active_video_call(cur, meeting["id"])
-    if not call:
-        raise ApiError(409, "Start the video call before recording it.")
-    if call["recording_status"] != "none":
-        raise ApiError(409, "This video call has already been recorded.")
-    bucket = os.environ["MEDIA_BUCKET"]
-    path = f"{meeting['id']}/{call['id']}"
-    disabled = {"State": "Disabled"}
+def _start_video_capture(cur, call, sink_arn):
     try:
         # The call ID makes a retried request return the same pipeline.
         capture = _media_pipelines().create_media_capture_pipeline(
             SourceType="ChimeSdkMeeting",
             SourceArn=call["chime_meeting_arn"],
             SinkType="S3Bucket",
-            SinkArn=f"arn:aws:s3:::{bucket}/{VIDEO_CAPTURE_PREFIX}/{path}",
+            SinkArn=sink_arn,
             ClientRequestToken=str(call["id"]),
             ChimeSdkMeetingConfiguration={
                 "ArtifactsConfiguration": {
@@ -1423,15 +1462,42 @@ def _start_video_recording(cur, meeting, user_id):
         (capture["MediaPipelineId"], capture["MediaPipelineArn"], call["id"]),
     )
     cur.connection.commit()
+
+
+def _start_video_recording(cur, meeting, user_id):
+    call = _active_video_call(cur, meeting["id"])
+    if not call:
+        raise ApiError(409, "Start the video call before recording it.")
+    call_id = call["id"]
+    bucket = os.environ["MEDIA_BUCKET"]
+    path = f"{meeting['id']}/{call_id}"
+    if call["recording_status"] == "none":
+        _start_video_capture(
+            cur, call, f"arn:aws:s3:::{bucket}/{VIDEO_CAPTURE_PREFIX}/{path}"
+        )
+        # Capture is durable across a timeout. The commit released the locks,
+        # so reacquire them and check whether someone stopped or ended the call.
+        meeting = _meeting(
+            cur, meeting["id"], user_id, owner_only=True, lock=True, editing=True
+        )
+        call = _active_video_call(cur, meeting["id"])
+        if not call or call["id"] != call_id:
+            raise ApiError(409, "The video call has ended.")
+    if call["recording_status"] != "recording":
+        raise ApiError(409, "This video call has already been recorded.")
+    if call["concatenation_pipeline_id"]:
+        return _meeting_details(cur, meeting, user_id)
+
+    disabled = {"State": "Disabled"}
     try:
         # Waits for the capture to stop, then joins its chunks into one MP4.
         concatenation = _media_pipelines().create_media_concatenation_pipeline(
-            ClientRequestToken=str(call["id"]),
+            ClientRequestToken=str(call_id),
             Sources=[
                 {
                     "Type": "MediaCapturePipeline",
                     "MediaCapturePipelineSourceConfiguration": {
-                        "MediaPipelineArn": capture["MediaPipelineArn"],
+                        "MediaPipelineArn": call["capture_pipeline_arn"],
                         "ChimeSdkMeetingConfiguration": {
                             # With AudioWithCompositedVideo, the capture writes
                             # audio and video together under composited-video/,
@@ -1460,20 +1526,28 @@ def _start_video_recording(cur, meeting, user_id):
             ],
         )["MediaConcatenationPipeline"]
     except (ClientError, BotoCoreError) as error:
-        # Without a concatenation there is no usable file, so stop capturing.
-        logger.warning("Recording could not be prepared (%s)", _chime_error(error))
+        if _error_code(error) not in (
+            "BadRequestException",
+            "ForbiddenException",
+            "UnauthorizedClientException",
+        ):
+            # A lost response may still have created the pipeline. Retry its token.
+            raise _video_unavailable(error) from None
+        # Chime rejected setup. Keep Stop recording available if cleanup fails.
         try:
             _media_pipelines().delete_media_capture_pipeline(
-                MediaPipelineId=capture["MediaPipelineId"]
+                MediaPipelineId=call["capture_pipeline_id"]
             )
         except (ClientError, BotoCoreError) as cleanup:
-            logger.warning("Capture cleanup failed (%s)", _error_code(cleanup))
+            if _error_code(cleanup) != "NotFoundException":
+                logger.warning("Capture cleanup failed (%s)", _error_code(cleanup))
+                raise _video_unavailable(error) from None
         cur.execute(
             "UPDATE video_calls SET recording_status = 'failed' WHERE id = %s",
             (call["id"],),
         )
         cur.connection.commit()
-        raise ApiError(503, VIDEO_UNAVAILABLE) from None
+        raise _video_unavailable(error) from None
     cur.execute(
         "UPDATE video_calls SET concatenation_pipeline_id = %s WHERE id = %s",
         (concatenation["MediaPipelineId"], call["id"]),

@@ -13,7 +13,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from uuid import uuid4
 
 
@@ -299,6 +299,56 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertFalse(ended["meeting"]["videoCall"]["active"])
         chime.delete_meeting.assert_called_once_with(MeetingId="chime-meeting")
 
+    def test_removing_participant_revokes_only_their_chime_attendee(self):
+        chime, _, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}"
+        self.assertEqual(self.call("POST", f"{path}/video-call")[0], 200)
+        self.assertEqual(self.call("POST", f"{path}/video-call", "member")[0], 200)
+        chime.list_attendees.side_effect = [
+            {
+                "Attendees": [{"AttendeeId": "owner-attendee", "ExternalUserId": OWNER}],
+                "NextToken": "next-page",
+            },
+            {"Attendees": [{"AttendeeId": "member-attendee", "ExternalUserId": MEMBER}]},
+        ]
+
+        self.assertEqual(self.call("DELETE", f"{path}/participants/{MEMBER}")[0], 200)
+        self.assertEqual(
+            chime.list_attendees.call_args_list,
+            [
+                call(MeetingId="chime-meeting", MaxResults=100),
+                call(MeetingId="chime-meeting", MaxResults=100, NextToken="next-page"),
+            ],
+        )
+        chime.delete_attendee.assert_called_once_with(
+            MeetingId="chime-meeting", AttendeeId="member-attendee"
+        )
+        self.assertEqual(self.call("POST", f"{path}/video-call", "member")[0], 404)
+        self.assertEqual(chime.create_attendee.call_count, 2)
+        chime.delete_meeting.assert_not_called()
+
+    def test_bulk_participant_removal_retries_failed_chime_revocation(self):
+        chime, _, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}"
+        self.assertEqual(self.call("POST", f"{path}/video-call")[0], 200)
+        chime.list_attendees.return_value = {
+            "Attendees": [{"AttendeeId": "member-attendee", "ExternalUserId": MEMBER}],
+        }
+        chime.delete_attendee.side_effect = aws_error(
+            "ServiceUnavailableException", "DeleteAttendee"
+        )
+
+        update = {"participantIds": []}
+        self.assertEqual(self.call("PATCH", path, body=update)[0], 503)
+        self.assertEqual(self.call("GET", path, "member")[0], 200)
+
+        chime.delete_attendee.side_effect = aws_error(
+            "NotFoundException", "DeleteAttendee"
+        )
+        self.assertEqual(self.call("PATCH", path, body=update)[0], 200)
+        self.assertEqual(self.call("GET", path, "member")[0], 404)
+        self.assertEqual(chime.delete_attendee.call_count, 2)
+
     def test_video_recording_becomes_a_transcribed_recording_once(self):
         _, pipelines, transcribe, _ = self.video_clients()
         path = f"/meetings/{MEETING}/video-call"
@@ -306,7 +356,10 @@ class ApiPermissionTests(unittest.TestCase):
         status, data = self.call("POST", f"{path}/recording")
         self.assertEqual(status, 200)
         self.assertEqual(data["meeting"]["videoCall"]["recordingStatus"], "recording")
-        self.assertEqual(self.call("POST", f"{path}/recording")[0], 409)
+        self.assertFalse(data["meeting"]["videoCall"]["recordingSetupPending"])
+        self.assertEqual(self.call("POST", f"{path}/recording")[0], 200)
+        pipelines.create_media_capture_pipeline.assert_called_once()
+        pipelines.create_media_concatenation_pipeline.assert_called_once()
         status, data = self.call("DELETE", f"{path}/recording")
         self.assertEqual(status, 200)
         self.assertEqual(data["meeting"]["videoCall"]["recordingStatus"], "processing")
@@ -320,6 +373,71 @@ class ApiPermissionTests(unittest.TestCase):
         meeting = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]
         self.assertEqual(meeting["videoCall"]["recordingStatus"], "ready")
         self.assertEqual(len(meeting["recordings"]), 1)
+
+    def test_video_recording_setup_resumes_after_timeout(self):
+        from botocore.exceptions import ReadTimeoutError
+
+        _, pipelines, transcribe, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        recording_path = f"{path}/recording"
+        call_id = self.call("POST", path)[1]["callId"]
+        concatenate = pipelines.create_media_concatenation_pipeline
+        create_concatenation = concatenate.side_effect
+
+        # A Lambda timeout interrupts the handler after capture was committed.
+        concatenate.side_effect = SystemExit("Lambda timed out")
+        with self.assertRaises(SystemExit):
+            self.call("POST", recording_path)
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertTrue(call["recordingSetupPending"])
+
+        # A later request can also lose its response from Chime.
+        concatenate.side_effect = ReadTimeoutError(endpoint_url="https://chime.test")
+        self.assertEqual(self.call("POST", recording_path)[0], 503)
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertTrue(call["recordingSetupPending"])
+        pipelines.delete_media_capture_pipeline.assert_not_called()
+
+        concatenate.side_effect = create_concatenation
+        status, data = self.call("POST", recording_path)
+        self.assertEqual(status, 200)
+        self.assertFalse(data["meeting"]["videoCall"]["recordingSetupPending"])
+        pipelines.create_media_capture_pipeline.assert_called_once()
+        self.assertEqual(concatenate.call_count, 3)
+        self.assertEqual(concatenate.call_args.kwargs["ClientRequestToken"], call_id)
+        for attempt in concatenate.call_args_list:
+            self.assertEqual(attempt, concatenate.call_args)
+
+        self.assertEqual(self.call("DELETE", recording_path)[0], 200)
+        self.video_events.lambda_handler(self.recording_event(call_id), None)
+        transcribe.start_transcription_job.assert_called_once()
+        meeting = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]
+        self.assertEqual(meeting["videoCall"]["recordingStatus"], "ready")
+        self.assertEqual(len(meeting["recordings"]), 1)
+
+    def test_recording_setup_cannot_resume_after_stop(self):
+        _, pipelines, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        recording_path = f"{path}/recording"
+        self.call("POST", path)
+        start_capture = self.handler._start_video_capture
+
+        def capture_then_stop(*args):
+            start_capture(*args)
+            with self.db.cursor(cursor_factory=self.handler.RealDictCursor) as cur:
+                meeting = self.handler._meeting(
+                    cur, MEETING, OWNER, owner_only=True, lock=True, editing=True
+                )
+                stopped = self.handler._stop_video_recording(cur, meeting, OWNER)
+                self.assertEqual(stopped["statusCode"], 200)
+            self.db.commit()
+
+        with patch.object(
+            self.handler, "_start_video_capture", side_effect=capture_then_stop
+        ):
+            self.assertEqual(self.call("POST", recording_path)[0], 409)
+        self.assertEqual(self.call("POST", recording_path)[0], 409)
+        pipelines.create_media_concatenation_pipeline.assert_not_called()
 
     def test_chime_events_settle_calls_and_failed_recordings(self):
         self.video_clients()
