@@ -1,54 +1,112 @@
+@property --appearance-dark {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
 :root {
   color-scheme: light dark;
-  --paper: light-dark(#f6f8fb, #121212);
-  --surface: light-dark(#ffffff, #1c1c1c);
-  --subtle: light-dark(#edf1f5, #272727);
-  --overlay: light-dark(#ffffff, #292929);
-  --ink: light-dark(#18253a, #f0f0f0);
-  --navy: light-dark(#112039, #f6f6f6);
-  --muted: light-dark(#46576a, #bcbcbc);
-  --line: light-dark(#d1dbe5, #3c3c3c);
-  --control-border: light-dark(#718398, #808080);
-  --blue-dark: light-dark(#175b9d, #94caff);
-  --primary: light-dark(#195ea7, #8fc6ff);
-  --on-primary: light-dark(#ffffff, #161616);
-  --primary-active: light-dark(#0f4278, #78b5f2);
-  --primary-hover: light-dark(#114b89, #b1d9ff);
-  --focus: light-dark(#1467b3, #9dd2ff);
-  --selected-indicator: light-dark(transparent, #9dd2ff);
-  --blue-surface: light-dark(#e8f2fc, #323232);
-  --blue-hover: light-dark(#dbeaf9, #303030);
-  --blue-line: light-dark(#82a5c7, #808080);
-  --blue-art: light-dark(#77b3dd, #788c9c);
-  --selection: light-dark(#b5ddff, #424c57);
-  --success-text: light-dark(#245b39, #b4d8be);
-  --success-fill: light-dark(#32734d, #83be95);
-  --success-surface: light-dark(#eaf4ee, #222823);
-  --success-line: light-dark(#9dbda8, #688574);
-  --warning-text: light-dark(#704a15, #eac894);
-  --warning-surface: light-dark(#fcf2df, #29251f);
-  --warning-line: light-dark(#c5a877, #947b52);
-  --danger-text: light-dark(#933c35, #f5aea8);
-  --danger-surface: light-dark(#fcf0ee, #2b2323);
-  --danger-hover: light-dark(#f7e1de, #392b2b);
-  --danger-line: light-dark(#ad5148, #c1807b);
-  --shadow: light-dark(#172b4212, #0000003b);
-  --dialog-shadow: light-dark(#12213b2b, #00000070);
-  --backdrop: light-dark(#1322376b, #000000ad);
+  --appearance-dark: 0;
+  --dark-share: calc(var(--appearance-dark) * 100%);
+  /* Change foreground contrast near the point where its surface changes polarity. */
+  --ink-progress: clamp(0, (var(--appearance-dark) - 0.2) / 0.6, 1);
+  --ink-share: calc(
+    var(--ink-progress) * var(--ink-progress) * (3 - 2 * var(--ink-progress)) *
+      100%
+  );
+  /* Filled controls turn light sooner than the surrounding page turns dark. */
+  --primary-ink-progress: clamp(0, (var(--appearance-dark) - 0.09) / 0.5, 1);
+  --primary-ink-share: calc(
+    var(--primary-ink-progress) * var(--primary-ink-progress) *
+      (3 - 2 * var(--primary-ink-progress)) * 100%
+  );
+  --paper: color-mix(in srgb, #f6f8fb, #121212 var(--dark-share));
+  --surface: color-mix(in srgb, #ffffff, #1c1c1c var(--dark-share));
+  --subtle: color-mix(in srgb, #edf1f5, #272727 var(--dark-share));
+  --overlay: color-mix(in srgb, #ffffff, #292929 var(--dark-share));
+  --ink: color-mix(in srgb, #18253a, #f0f0f0 var(--ink-share));
+  --navy: color-mix(in srgb, #112039, #f6f6f6 var(--dark-share));
+  --muted: color-mix(in srgb, #46576a, #bcbcbc var(--dark-share));
+  --line: color-mix(in srgb, #d1dbe5, #3c3c3c var(--dark-share));
+  --control-border: color-mix(in srgb, #718398, #808080 var(--dark-share));
+  --button-border: color-mix(
+    in srgb,
+    #718398,
+    rgb(128 128 128 / 60%) var(--dark-share)
+  );
+  --blue-dark: color-mix(in srgb, #175b9d, #80bfff var(--ink-share));
+  --on-primary: color-mix(in srgb, #ffffff, #161616 var(--primary-ink-share));
+  --focus: color-mix(in srgb, #1467b3, #9dd2ff var(--dark-share));
+  --selected-indicator: color-mix(
+    in srgb,
+    transparent,
+    #9dd2ff var(--dark-share)
+  );
+  --blue-surface: color-mix(in srgb, #e8f2fc, #323232 var(--dark-share));
+  --blue-hover: color-mix(in srgb, #dbeaf9, #303030 var(--dark-share));
+  --blue-line: color-mix(in srgb, #82a5c7, #808080 var(--dark-share));
+  --blue-art: color-mix(in srgb, #77b3dd, #788c9c var(--dark-share));
+  --selection: color-mix(in srgb, #b5ddff, #424c57 var(--dark-share));
+  --success-text: color-mix(in srgb, #245b39, #a0dcb2 var(--ink-share));
+  --success-fill: color-mix(in srgb, #32734d, #75c28c var(--dark-share));
+  --success-surface: color-mix(in srgb, #eaf4ee, #222823 var(--dark-share));
+  --success-line: color-mix(in srgb, #9dbda8, #608b6d var(--dark-share));
+  --warning-text: color-mix(in srgb, #704a15, #f4c16e var(--ink-share));
+  --warning-surface: color-mix(in srgb, #fcf2df, #29251f var(--dark-share));
+  --warning-line: color-mix(in srgb, #c5a877, #a78144 var(--dark-share));
+  --danger-text: color-mix(in srgb, #933c35, #ff7b75 var(--ink-share));
+  --danger-surface: color-mix(in srgb, #fcf0ee, #2b2323 var(--dark-share));
+  --danger-hover: color-mix(in srgb, #f7e1de, #392b2b var(--dark-share));
+  --danger-line: color-mix(in srgb, #ad5148, #dd6059 var(--dark-share));
+  --shadow: color-mix(in srgb, #172b4212, #0000003b var(--dark-share));
+  --dialog-shadow: color-mix(in srgb, #12213b2b, #00000070 var(--dark-share));
+  --backdrop: color-mix(in srgb, #1322376b, #000000ad var(--dark-share));
   --serif: Georgia, "Times New Roman", serif;
   --sans: "Avenir Next", Avenir, "Segoe UI", sans-serif;
-  --brand-lockup: url("/brand/meeting-momentum-light.svg");
+  --brand-lockup-light: url("/brand/meeting-momentum-light.svg");
+  --brand-lockup-dark: url("/brand/meeting-momentum-dark.svg");
+  --brand-lockup: var(--brand-lockup-light);
+}
+:root,
+.hero-actions > .button-primary {
+  --primary: color-mix(
+    in srgb,
+    #195ea7,
+    var(--primary-dark-fill, #7abaff) var(--dark-share)
+  );
+  --primary-active: color-mix(
+    in srgb,
+    #0f4278,
+    var(--primary-dark-pressed, #67aaf2) var(--dark-share)
+  );
+  --primary-hover: color-mix(
+    in srgb,
+    #114b89,
+    var(--primary-dark-hover, #a2ceff) var(--dark-share)
+  );
 }
 :root[data-theme="light"] {
   color-scheme: light;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --brand-lockup: url("/brand/meeting-momentum-dark.svg");
+  --appearance-dark: 1;
+  --brand-lockup: var(--brand-lockup-dark);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
-    --brand-lockup: url("/brand/meeting-momentum-dark.svg");
+    --appearance-dark: 1;
+    --brand-lockup: var(--brand-lockup-dark);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    transition: --appearance-dark 240ms cubic-bezier(0.35, 0.1, 0.5, 1);
+  }
+}
+@media (forced-colors: active) {
+  :root {
+    transition: none;
   }
 }
 * {
@@ -125,10 +183,23 @@ svg {
   color: var(--navy);
 }
 .wordmark-art {
-  display: block;
+  display: grid;
   block-size: 52px;
   aspect-ratio: 120.6185 / 40;
-  background: var(--brand-lockup) left center / contain no-repeat;
+}
+.wordmark-art::before,
+.wordmark-art::after {
+  content: "";
+  grid-area: 1 / 1;
+  background: var(--brand-image) left center / contain no-repeat;
+}
+.wordmark-art::before {
+  --brand-image: var(--brand-lockup-light);
+  opacity: calc(1 - var(--appearance-dark));
+}
+.wordmark-art::after {
+  --brand-image: var(--brand-lockup-dark);
+  opacity: var(--appearance-dark);
 }
 @media (hover: hover) {
   .wordmark:hover .wordmark-art {
@@ -149,8 +220,13 @@ svg {
     mask: var(--brand-lockup) left center / contain no-repeat;
     forced-color-adjust: none;
   }
+  .wordmark-art::before,
+  .wordmark-art::after {
+    content: none;
+  }
 }
 .site-nav {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 30px;
@@ -171,8 +247,47 @@ svg {
   color: var(--navy);
   border-bottom-color: var(--focus);
 }
-.site-nav a:hover {
-  color: var(--blue-dark);
+.site-nav[data-current-indicator] a[aria-current="page"] {
+  border-bottom-color: transparent;
+}
+.site-nav::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--nav-current-width, 0px);
+  height: 2px;
+  background: var(--focus);
+  border-radius: 1px;
+  pointer-events: none;
+  visibility: hidden;
+  transform: translate(var(--nav-current-x, 0px), var(--nav-current-y, 0px));
+}
+.site-nav[data-current-indicator]::after {
+  visibility: visible;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .site-nav[data-slide-indicator]::after {
+    transition:
+      transform 190ms cubic-bezier(0.2, 0.75, 0.3, 1),
+      width 190ms cubic-bezier(0.2, 0.75, 0.3, 1);
+  }
+  .wordmark-art {
+    transition: opacity 120ms ease-out;
+  }
+}
+@media (forced-colors: active) {
+  .site-nav::after {
+    display: none;
+  }
+  .site-nav[data-current-indicator] a[aria-current="page"] {
+    border-bottom-color: Highlight;
+  }
+}
+@media (hover: hover) {
+  .site-nav a:hover {
+    color: var(--blue-dark);
+  }
 }
 .button {
   display: inline-flex;
@@ -201,19 +316,23 @@ svg {
 .button-primary {
   background: var(--primary);
   color: var(--on-primary);
-  box-shadow: 0 4px 0 var(--shadow);
-}
-.button-primary:not(:disabled):hover {
-  background: var(--primary-hover);
+  box-shadow:
+    0 4px 0 var(--shadow),
+    inset 0 0 0 2px transparent;
 }
 .button-quiet {
   background: transparent;
   color: var(--muted);
   padding-inline: 9px;
 }
-.button-quiet:not(:disabled):hover {
-  background: var(--blue-hover);
-  color: var(--ink);
+@media (hover: hover) {
+  .button-primary:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--primary-hover);
+  }
+  .button-quiet:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--blue-hover);
+    color: var(--ink);
+  }
 }
 .hero {
   display: grid;
@@ -256,6 +375,13 @@ svg {
   display: flex;
   gap: 17px;
   align-items: center;
+}
+.hero-actions > .button-primary {
+  /* Keep the label steady while the fill fades between the two blues. */
+  --primary-dark-fill: #256db4;
+  --primary-dark-pressed: #215e9e;
+  --primary-dark-hover: #2873b9;
+  color: #ffffff;
 }
 .hero .button {
   padding-inline: 23px;
@@ -944,8 +1070,10 @@ textarea::placeholder {
   font-weight: 600;
   white-space: nowrap;
 }
-.nav-signout:hover {
-  color: var(--blue-dark);
+@media (hover: hover) {
+  .nav-signout:enabled:hover {
+    color: var(--blue-dark);
+  }
 }
 @media (max-width: 700px) {
   .auth-page {
@@ -1802,7 +1930,7 @@ textarea {
   place-items: center;
   width: 44px;
   height: 44px;
-  border: 1px solid var(--control-border);
+  border: 1px solid var(--button-border);
   border-radius: 12px;
   background: var(--surface);
   color: var(--muted);
@@ -1875,12 +2003,14 @@ textarea {
   background: var(--danger-hover);
 }
 .button-secondary {
-  border-color: var(--control-border);
+  border-color: var(--button-border);
   background: var(--surface);
   color: var(--blue-dark);
 }
-.button-secondary:not(:disabled, [aria-disabled="true"]):hover {
-  background: var(--blue-surface);
+@media (hover: hover) {
+  .button-secondary:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--blue-surface);
+  }
 }
 .meeting-description {
   color: var(--muted);
@@ -2411,8 +2541,10 @@ button.recording-upload-button[aria-disabled="true"] {
 .icon-close > svg {
   display: block;
 }
-.icon-close:hover {
-  background: var(--subtle);
+@media (hover: hover) {
+  .icon-close:enabled:hover {
+    background: var(--subtle);
+  }
 }
 .icon-close:disabled {
   opacity: 0.55;
@@ -2732,9 +2864,10 @@ button.recording-upload-button[aria-disabled="true"] {
   border: 1px solid var(--danger-line);
   background: var(--danger-surface);
 }
-.button-danger:not(:disabled):hover {
-  background: var(--danger-hover);
-  border-color: var(--danger-line);
+@media (hover: hover) {
+  .button-danger:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--danger-hover);
+  }
 }
 :is(.meeting-delete-confirmation, .action-item-cancel-confirmation) {
   display: grid;
@@ -4014,7 +4147,6 @@ button.recording-upload-button[aria-disabled="true"] {
   border-inline-start: 1px solid var(--line);
 }
 .appearance-toggle {
-  --appearance-dark: 0;
   display: grid;
   place-items: center;
   inline-size: 44px;
@@ -4025,15 +4157,6 @@ button.recording-upload-button[aria-disabled="true"] {
   background-color: transparent;
   color: var(--muted);
   cursor: pointer;
-}
-/* Match the page's effective color scheme on the first paint. */
-:root[data-theme="dark"] .appearance-toggle {
-  --appearance-dark: 1;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .appearance-toggle {
-    --appearance-dark: 1;
-  }
 }
 .appearance-icon {
   display: grid;
@@ -4050,13 +4173,6 @@ button.recording-upload-button[aria-disabled="true"] {
   opacity: var(--appearance-dark);
   transform: rotate(calc(-18deg * (1 - var(--appearance-dark))))
     scale(calc(0.8 + 0.2 * var(--appearance-dark)));
-}
-@media (prefers-reduced-motion: no-preference) {
-  .appearance-icon {
-    transition:
-      opacity 160ms ease-out,
-      transform 160ms cubic-bezier(0.2, 0.75, 0.3, 1);
-  }
 }
 @media (hover: hover) {
   .appearance-toggle:hover {
@@ -4425,14 +4541,17 @@ button.recording-upload-button[aria-disabled="true"] {
     border-color: var(--muted);
   }
 }
-button:enabled:active,
-.recap button.button:enabled:active,
-a.button:active,
+button:enabled:not([aria-disabled="true"]):active,
+.recap button.button:enabled:not([aria-disabled="true"]):active,
+a.button:not([aria-disabled="true"]):active,
 summary:active {
   box-shadow: inset 0 0 0 2px currentColor;
 }
-.button.button-primary:not(:disabled):active {
+.button.button-primary:not(:disabled, [aria-disabled="true"]):active {
   background: var(--primary-active);
+  box-shadow:
+    0 4px 0 transparent,
+    inset 0 0 0 2px currentColor;
 }
 :is(.site-nav a, .auth-text-link, .action-soonest a):active {
   color: var(--primary-active);
@@ -4447,4 +4566,52 @@ summary:active {
 .participant-option:has(input:enabled):active {
   color: var(--ink);
   background-color: var(--blue-hover);
+}
+
+/* Keep feedback independent of the page-wide color transition. */
+@media (prefers-reduced-motion: no-preference) {
+  :where(
+    :root:not([data-appearance-fading])
+      :is(
+        a[href],
+        button,
+        summary,
+        input,
+        select,
+        textarea,
+        .picker-control option,
+        .participant-option,
+        .profile-checkbox,
+        .appearance-options label,
+        [role="option"],
+        [role="button"]
+      )
+  ),
+  :where(:root:not([data-appearance-fading]) input)::file-selector-button {
+    transition-property:
+      background-color, border-color, color, box-shadow, accent-color;
+    transition-duration: var(--feedback-duration, 120ms);
+    transition-timing-function: ease-out;
+  }
+  :where(a[href], button, summary, label, [role="button"]):active {
+    --feedback-duration: 70ms;
+  }
+  :where(
+    dialog[open],
+    .meeting-actions-disclosure[open] > .meeting-actions-popover,
+    .desktop-picker-panel[data-entering]:not([data-exiting])
+  ) {
+    animation: surface-appear 140ms ease-out;
+  }
+  @supports selector(select::picker(select)) {
+    select:open::picker(select) {
+      animation: surface-appear 140ms ease-out;
+    }
+  }
+}
+
+@keyframes surface-appear {
+  from {
+    opacity: 0.84;
+  }
 }

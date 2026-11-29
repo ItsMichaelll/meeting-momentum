@@ -1,6 +1,6 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import {
   appearanceChoice,
   appearanceKey,
@@ -70,6 +70,29 @@ export function AppearanceToggle() {
     effectiveDarkMode,
     serverMode,
   );
+  useEffect(() => {
+    const root = document.documentElement;
+    const events = [
+      "transitionrun",
+      "transitionend",
+      "transitioncancel",
+    ] as const;
+    function syncControlTransitions(event: TransitionEvent) {
+      if (event.target === root && event.propertyName === "--appearance-dark") {
+        root.toggleAttribute(
+          "data-appearance-fading",
+          event.type === "transitionrun",
+        );
+      }
+    }
+    for (const event of events)
+      root.addEventListener(event, syncControlTransitions);
+    return () => {
+      for (const event of events)
+        root.removeEventListener(event, syncControlTransitions);
+      root.removeAttribute("data-appearance-fading");
+    };
+  }, []);
   return (
     <div className="appearance-menu">
       <button

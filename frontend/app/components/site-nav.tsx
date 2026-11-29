@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentUser } from "aws-amplify/auth";
 import { configureAuth, endSession } from "../lib/auth";
 import { AppearanceToggle } from "./appearance-control";
@@ -21,6 +21,50 @@ export function SiteNav() {
   const [signedIn, setSignedIn] = useState(false);
   const [pending, setPending] = useState(false);
   const uploading = useUploadsInProgress();
+  const navRef = useRef<HTMLElement>(null);
+  const previousPath = useRef(pathname);
+
+  useLayoutEffect(() => {
+    const nav = navRef.current;
+    const routeChanged = previousPath.current !== pathname;
+    previousPath.current = pathname;
+    const current = nav?.querySelector<HTMLAnchorElement>(
+      'a[aria-current="page"]',
+    );
+    if (!nav || !current) {
+      nav?.removeAttribute("data-current-indicator");
+      return;
+    }
+
+    const placeIndicator = (animate: boolean) => {
+      const x = `${current.offsetLeft}px`;
+      const y = `${current.offsetTop + current.offsetHeight - 2}px`;
+      const width = `${current.offsetWidth}px`;
+      const style = nav.style;
+      if (
+        style.getPropertyValue("--nav-current-x") === x &&
+        style.getPropertyValue("--nav-current-y") === y &&
+        style.getPropertyValue("--nav-current-width") === width
+      )
+        return;
+
+      nav.toggleAttribute(
+        "data-slide-indicator",
+        animate && nav.hasAttribute("data-current-indicator"),
+      );
+      style.setProperty("--nav-current-x", x);
+      style.setProperty("--nav-current-y", y);
+      style.setProperty("--nav-current-width", width);
+    };
+
+    placeIndicator(routeChanged);
+    nav.setAttribute("data-current-indicator", "");
+    const observer = new ResizeObserver(() => placeIndicator(false));
+    observer.observe(nav);
+    for (const item of nav.children) observer.observe(item);
+    return () => observer.disconnect();
+  }, [pathname, signedIn, pending]);
+
   useEffect(() => {
     let revision = 0;
     async function check(event?: Event) {
@@ -56,7 +100,7 @@ export function SiteNav() {
     }
   }
   return (
-    <nav className="site-nav" aria-label="Main navigation">
+    <nav ref={navRef} className="site-nav" aria-label="Main navigation">
       {links
         .filter(({ href }) => signedIn || href === "/")
         .map(({ href, label }) => (

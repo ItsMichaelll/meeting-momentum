@@ -147,7 +147,7 @@ function ActionItemsView({
           className="meeting-section"
           aria-labelledby="action-soonest-heading"
         >
-          <h2 id="action-soonest-heading">Due soonest</h2>
+          <h2 id="action-soonest-heading">Due soon</h2>
           {soonest.length ? (
             <ol className="action-soonest">
               {soonest.map((item) => (
