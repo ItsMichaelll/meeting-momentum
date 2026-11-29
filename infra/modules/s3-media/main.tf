@@ -58,10 +58,12 @@ data "aws_caller_identity" "current" {}
 
 data "aws_iam_policy_document" "tls_only" {
   statement {
+    # Concatenation reads the capture chunks back from this same bucket, so
+    # Chime also needs to list and read them, not just write.
     sid       = "AllowChimeMediaPipelines"
     effect    = "Allow"
-    actions   = ["s3:PutObject", "s3:PutObjectAcl"]
-    resources = ["${aws_s3_bucket.this.arn}/*"]
+    actions   = ["s3:PutObject", "s3:PutObjectAcl", "s3:GetObject", "s3:ListBucket"]
+    resources = [aws_s3_bucket.this.arn, "${aws_s3_bucket.this.arn}/*"]
 
     principals {
       type        = "Service"

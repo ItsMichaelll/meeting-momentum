@@ -1294,8 +1294,17 @@ def _mark_video_call_ended(cur, call_id):
         )
 
 
+def _chime_error(error):
+    # Chime's message names the setting it rejected; the code alone does not.
+    if isinstance(error, ClientError):
+        detail = error.response.get("Error", {}).get("Message")
+        if detail:
+            return f"{_error_code(error)}: {detail}"
+    return _error_code(error)
+
+
 def _video_unavailable(error):
-    logger.warning("Chime request failed (%s)", _error_code(error))
+    logger.warning("Chime request failed (%s)", _chime_error(error))
     return ApiError(503, VIDEO_UNAVAILABLE)
 
 
@@ -1448,7 +1457,7 @@ def _start_video_recording(cur, meeting, user_id):
         )["MediaConcatenationPipeline"]
     except (ClientError, BotoCoreError) as error:
         # Without a concatenation there is no usable file, so stop capturing.
-        logger.warning("Recording could not be prepared (%s)", _error_code(error))
+        logger.warning("Recording could not be prepared (%s)", _chime_error(error))
         try:
             _media_pipelines().delete_media_capture_pipeline(
                 MediaPipelineId=capture["MediaPipelineId"]
