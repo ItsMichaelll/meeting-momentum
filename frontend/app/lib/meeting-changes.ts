@@ -1,5 +1,18 @@
 import type { MeetingDetails, MeetingInput } from "./api";
 
+export type ApplyMeetingPatch = (
+  patch: (current: MeetingDetails) => Partial<MeetingDetails>,
+) => void;
+
+export function upsertMeetingItem<T extends { id: string }>(
+  items: T[],
+  item: T,
+): T[] {
+  return items.some(({ id }) => id === item.id)
+    ? items.map((current) => (current.id === item.id ? item : current))
+    : [...items, item];
+}
+
 /** Omit untouched fields so a stale form cannot overwrite unrelated edits. */
 export function meetingChanges(
   initial: MeetingDetails,

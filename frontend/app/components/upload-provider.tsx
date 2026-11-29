@@ -12,7 +12,12 @@ import {
   type ReactNode,
 } from "react";
 import { uploadRecording, type MeetingDetails } from "../lib/api";
+import { signOutStatusEvent } from "../lib/auth";
 import { CloseButton } from "./close-button";
+import { WorkStatus } from "./work-status";
+
+export const recordingUploadGuidance =
+  "You can move around the app. Keep this tab open and avoid reloading until the upload finishes.";
 
 export type RecordingUpload = {
   id: number;
@@ -22,8 +27,6 @@ export type RecordingUpload = {
   progress: number;
   state: "uploading" | "done" | "error";
   error?: string;
-  // Set when the upload finishes, so pages only apply results they haven't loaded.
-  finishedAt?: number;
   meeting?: MeetingDetails;
 };
 
@@ -45,11 +48,29 @@ function useUploadContext() {
 // Uploads live in the root layout, so in-app navigation no longer cancels them.
 export function UploadProvider({ children }: { children: ReactNode }) {
   const [uploads, setUploads] = useState<RecordingUpload[]>([]);
+  const [session, setSession] = useState(() => new AbortController());
+  const currentSession = useRef(session);
   const [watched, setWatched] = useState<Record<string, number>>({});
   const nextId = useRef(1);
   const uploading = uploads.some((upload) => upload.state === "uploading");
 
-  // A full reload or closing the tab is the one thing that still cancels them.
+  useEffect(() => {
+    function onSignOutStatus(event: Event) {
+      if (!(event instanceof CustomEvent)) return;
+      if (event.detail === "pending") {
+        currentSession.current.abort();
+        setUploads([]);
+      } else if (event.detail === "finished") {
+        const nextSession = new AbortController();
+        currentSession.current = nextSession;
+        setSession(nextSession);
+      }
+    }
+    window.addEventListener(signOutStatusEvent, onSignOutStatus);
+    return () =>
+      window.removeEventListener(signOutStatusEvent, onSignOutStatus);
+  }, []);
+
   useEffect(() => {
     if (!uploading) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -69,6 +90,9 @@ export function UploadProvider({ children }: { children: ReactNode }) {
 
   const start = useCallback(
     (meeting: { id: string; title: string }, file: File) => {
+      // A meeting creation from the previous session may resolve after sign-out.
+      const { signal } = session;
+      if (signal.aborted) return;
       const id = nextId.current++;
       setUploads((previous) => [
         // A new upload replaces finished notices for the same meeting.
@@ -85,28 +109,35 @@ export function UploadProvider({ children }: { children: ReactNode }) {
           state: "uploading",
         },
       ]);
-      uploadRecording(meeting.id, file, (progress) =>
-        update(id, { progress }),
+      uploadRecording(
+        meeting.id,
+        file,
+        (progress) => {
+          if (!signal.aborted) update(id, { progress });
+        },
+        signal,
       ).then(
-        (data) =>
+        (data) => {
+          if (signal.aborted) return;
           update(id, {
             state: "done",
             progress: 100,
             meeting: data.meeting,
-            finishedAt: Date.now(),
-          }),
-        (error: unknown) =>
+          });
+        },
+        (error: unknown) => {
+          if (signal.aborted) return;
           update(id, {
             state: "error",
-            finishedAt: Date.now(),
             error:
               error instanceof Error
                 ? error.message
                 : "We couldn't upload that recording. Please try again.",
-          }),
+          });
+        },
       );
     },
-    [update],
+    [session, update],
   );
 
   const dismiss = useCallback(
@@ -162,6 +193,22 @@ function UploadToast({
   onDismiss: () => void;
 }) {
   const href = `/meetings/details/?id=${encodeURIComponent(upload.meetingId)}`;
+  const hintId = `upload-guidance-${upload.id}`;
+  if (upload.state === "uploading") {
+    return (
+      <div className="upload-toast upload-toast-uploading">
+        <WorkStatus
+          kind="upload"
+          label="Uploading recording"
+          detail={`${upload.fileName} · ${upload.meetingTitle}`}
+          progress={upload.progress}
+          progressLabel={`Upload progress for ${upload.fileName}`}
+          progressDescribedBy={hintId}
+        />
+        <p id={hintId}>{recordingUploadGuidance}</p>
+      </div>
+    );
+  }
   return (
     <div
       className={`upload-toast upload-toast-${upload.state}`}
@@ -169,36 +216,23 @@ function UploadToast({
     >
       <div className="upload-toast-heading">
         <strong>
-          {upload.state === "uploading"
-            ? `Uploading recording… ${upload.progress}%`
-            : upload.state === "done"
-              ? "Recording uploaded"
-              : "Recording didn't upload"}
+          {upload.state === "done"
+            ? "Recording uploaded"
+            : "Recording didn't upload"}
         </strong>
-        {upload.state !== "uploading" && (
-          <CloseButton label="Dismiss upload notice" onClick={onDismiss} />
-        )}
+        <CloseButton label="Dismiss upload notice" onClick={onDismiss} />
       </div>
       <p>
         {upload.fileName} · {upload.meetingTitle}
       </p>
-      {upload.state === "uploading" && (
-        <progress
-          max={100}
-          value={upload.progress}
-          aria-label={`Upload progress for ${upload.fileName}`}
-        />
-      )}
       {upload.state === "error" && (
         <p className="upload-toast-error">
           {upload.error} You can upload it again from the meeting page.
         </p>
       )}
-      {upload.state !== "uploading" && (
-        <Link href={href} onClick={onDismiss}>
-          View meeting
-        </Link>
-      )}
+      <Link href={href} onClick={onDismiss}>
+        View meeting
+      </Link>
     </div>
   );
 }
@@ -217,16 +251,14 @@ export function useStartUpload() {
 }
 
 /**
- * Uploads for one meeting while its page is open. `onFinished` receives each
- * upload that completes after the page mounted (the page's own fetch already
- * includes anything that finished earlier).
+ * Deliver successful uploads for this meeting, including uploads that finished
+ * between the page's initial fetch and its recordings section mounting.
  */
 export function useMeetingUploads(
   meetingId: string,
   onFinished: (upload: RecordingUpload) => void,
 ) {
   const { uploads, start, dismiss, watch } = useUploadContext();
-  const mountedAt = useRef(0);
   const handled = useRef(new Set<number>());
   const finished = useRef(onFinished);
   const mine = uploads.filter((upload) => upload.meetingId === meetingId);
@@ -236,7 +268,6 @@ export function useMeetingUploads(
     latest.current = mine;
   });
   useEffect(() => {
-    mountedAt.current = Date.now();
     const unwatch = watch(meetingId);
     return () => {
       unwatch();
@@ -248,11 +279,7 @@ export function useMeetingUploads(
   }, [meetingId, watch, dismiss]);
   useEffect(() => {
     for (const upload of mine) {
-      if (
-        upload.finishedAt &&
-        upload.finishedAt >= mountedAt.current &&
-        !handled.current.has(upload.id)
-      ) {
+      if (upload.state === "done" && !handled.current.has(upload.id)) {
         handled.current.add(upload.id);
         finished.current(upload);
       }

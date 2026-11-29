@@ -1,22 +1,47 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+} from "react";
 import {
   fetchMeeting,
   type MeetingDetails,
   type MeetingSummary,
 } from "../lib/api";
+import { Icon } from "./icons";
 import { MeetingDialog } from "./meeting-dialog";
 
 export type CalendarView = "month" | "week";
 
 const MINUTES_PER_DAY = 24 * 60;
-const HOUR_HEIGHT = 48;
+const HOUR_HEIGHT = 32;
+const MIN_EVENT_HEIGHT = 24;
 const DEFAULT_DURATION_MINUTES = 30;
-const FIRST_VISIBLE_HOUR = 7;
+const MORNING = 8;
+const HOURS_PER_DAY = 24;
 const MONTH_CHIP_LIMIT = 3;
 const timeFormat = { hour: "numeric", minute: "2-digit" } as const;
+const narrowWeek = "(max-width: 760px)";
+
+function watchWeekWidth(onChange: () => void) {
+  const media = matchMedia(narrowWeek);
+  media.addEventListener("change", onChange);
+  return () => media.removeEventListener("change", onChange);
+}
+
+function isNarrowWeek() {
+  return matchMedia(narrowWeek).matches;
+}
+
+function initialWeekWidth() {
+  return false;
+}
 
 function startOfDay(date: Date) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate());
@@ -82,12 +107,17 @@ function placeSegments(segments: Segment[]): PlacedSegment[] {
     columnEnds = [];
   };
   for (const segment of segments) {
-    if (segment.top >= groupEnd) closeGroup();
-    let column = columnEnds.findIndex((end) => end <= segment.top);
+    // Reserve the clickable area as well as the duration, including short
+    // back-to-back meetings near midnight.
+    const minimumMinutes = (MIN_EVENT_HEIGHT / HOUR_HEIGHT) * 60;
+    const top = Math.min(segment.top, MINUTES_PER_DAY - minimumMinutes);
+    const bottom = Math.max(segment.bottom, top + minimumMinutes);
+    if (top >= groupEnd) closeGroup();
+    let column = columnEnds.findIndex((end) => end <= top);
     if (column === -1) column = columnEnds.length;
-    columnEnds[column] = segment.bottom;
-    groupEnd = Math.max(groupEnd, segment.bottom);
-    const item = { ...segment, column, columns: 1 };
+    columnEnds[column] = bottom;
+    groupEnd = Math.max(groupEnd, bottom);
+    const item = { ...segment, top, bottom, column, columns: 1 };
     group.push(item);
     placed.push(item);
   }
@@ -110,7 +140,25 @@ function meetingLabel(meeting: MeetingSummary) {
     month: "long",
     day: "numeric",
   });
-  return `${meeting.title}, ${day}, ${formatRange(start, end)}`;
+  const time = meeting.endsAt
+    ? formatRange(start, end)
+    : start.toLocaleTimeString(undefined, timeFormat);
+  return `${meeting.title}, ${day}, ${time}, ${statusLabel(meeting.status)}`;
+}
+
+function segmentTime(segment: Segment, day: Date) {
+  if (segment.start < day) {
+    return segment.end >= addDays(day, 1)
+      ? "Continues all day"
+      : `Continues until ${segment.end.toLocaleTimeString(undefined, timeFormat)}`;
+  }
+  return segment.meeting.endsAt
+    ? formatRange(segment.start, segment.end)
+    : segment.start.toLocaleTimeString(undefined, timeFormat);
+}
+
+function eventId(day: Date, meeting: MeetingSummary) {
+  return `calendar-event-${day.getTime()}-${meeting.id}`;
 }
 
 function statusLabel(status: MeetingSummary["status"]) {
@@ -153,6 +201,24 @@ export function MeetingCalendar({
 }) {
   const [anchor, setAnchor] = useState(() => startOfDay(new Date()));
   const [selected, setSelected] = useState<MeetingSummary | null>(null);
+  const previewTrigger = useRef<HTMLButtonElement | null>(null);
+  function openPreview(meeting: MeetingSummary, trigger: HTMLButtonElement) {
+    previewTrigger.current = trigger;
+    setSelected(meeting);
+  }
+  useEffect(() => {
+    if (!selected && previewTrigger.current) {
+      previewTrigger.current.focus({ preventScroll: true });
+      previewTrigger.current = null;
+    }
+  }, [selected]);
+  const revealEvent = useRef<string | null>(null);
+  useEffect(() => {
+    if (view === "week" && revealEvent.current) {
+      document.getElementById(revealEvent.current)?.focus();
+      revealEvent.current = null;
+    }
+  }, [anchor, view]);
   function move(step: number) {
     setAnchor((current) =>
       view === "month"
@@ -170,7 +236,7 @@ export function MeetingCalendar({
             onClick={() => move(-1)}
             aria-label={`Previous ${view}`}
           >
-            ‹
+            <Icon name="chevron-left" size={18} />
           </button>
           <button
             type="button"
@@ -178,32 +244,33 @@ export function MeetingCalendar({
             onClick={() => move(1)}
             aria-label={`Next ${view}`}
           >
-            ›
-          </button>
-          <button
-            type="button"
-            className="button button-quiet calendar-today"
-            onClick={() => setAnchor(startOfDay(new Date()))}
-          >
-            Today
+            <Icon name="chevron-right" size={18} />
           </button>
         </div>
         <h3 className="calendar-heading" aria-live="polite">
           {headingFor(view, anchor)}
         </h3>
+        <button
+          type="button"
+          className="button button-quiet calendar-today"
+          onClick={() => setAnchor(startOfDay(new Date()))}
+        >
+          Today
+        </button>
       </div>
       {view === "month" ? (
         <MonthGrid
           meetings={meetings}
           anchor={anchor}
-          onSelect={setSelected}
-          onShowWeek={(day) => {
+          onSelect={openPreview}
+          onShowWeek={(day, meeting) => {
+            revealEvent.current = eventId(day, meeting);
             setAnchor(day);
             onViewChange("week");
           }}
         />
       ) : (
-        <WeekGrid meetings={meetings} anchor={anchor} onSelect={setSelected} />
+        <WeekGrid meetings={meetings} anchor={anchor} onSelect={openPreview} />
       )}
       {selected && (
         <MeetingPreview meeting={selected} onClose={() => setSelected(null)} />
@@ -220,75 +287,114 @@ function MonthGrid({
 }: {
   meetings: MeetingSummary[];
   anchor: Date;
-  onSelect: (meeting: MeetingSummary) => void;
-  onShowWeek: (day: Date) => void;
+  onSelect: (meeting: MeetingSummary, trigger: HTMLButtonElement) => void;
+  onShowWeek: (day: Date, firstHidden: MeetingSummary) => void;
 }) {
   const today = startOfDay(new Date());
   const first = startOfWeek(
     new Date(anchor.getFullYear(), anchor.getMonth(), 1),
   );
-  const days = Array.from({ length: 42 }, (_, index) => addDays(first, index));
+  const last = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0);
+  const weekCount = Math.ceil(
+    (new Date(anchor.getFullYear(), anchor.getMonth(), 1).getDay() +
+      last.getDate()) /
+      7,
+  );
+  const weeks = Array.from({ length: weekCount }, (_, week) =>
+    Array.from({ length: 7 }, (_, weekday) =>
+      addDays(first, week * 7 + weekday),
+    ),
+  );
   return (
-    <div className="calendar-month" role="grid" aria-readonly="true">
-      <div className="calendar-weekdays" role="row">
-        {days.slice(0, 7).map((day) => (
-          <span role="columnheader" key={day.getDay()}>
-            {day.toLocaleDateString(undefined, { weekday: "short" })}
-          </span>
-        ))}
-      </div>
-      <div className="calendar-month-days">
-        {days.map((day) => {
-          const segments = segmentsForDay(meetings, day);
-          const hidden = segments.length - MONTH_CHIP_LIMIT;
-          const outside = day.getMonth() !== anchor.getMonth();
-          return (
-            <div
-              role="gridcell"
-              key={day.getTime()}
-              className={`calendar-day${outside ? " calendar-day-outside" : ""}${sameDay(day, today) ? " calendar-day-today" : ""}`}
-            >
-              <span className="calendar-day-number">
-                <time dateTime={day.toISOString().slice(0, 10)}>
-                  {day.getDate()}
-                </time>
-              </span>
-              <ul className="calendar-day-events">
-                {segments
-                  .slice(0, hidden > 0 ? MONTH_CHIP_LIMIT - 1 : undefined)
-                  .map(({ meeting, start }) => (
-                    <li key={meeting.id}>
+    <div className="calendar-month-viewport">
+      <table
+        className="calendar-month"
+        aria-label={headingFor("month", anchor)}
+      >
+        <thead>
+          <tr className="calendar-weekdays">
+            {weeks[0].map((day) => (
+              <th scope="col" key={day.getDay()}>
+                {day.toLocaleDateString(undefined, { weekday: "short" })}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {weeks.map((days) => (
+            <tr key={days[0].getTime()}>
+              {days.map((day) => {
+                const segments = segmentsForDay(meetings, day);
+                const visible =
+                  segments.length > MONTH_CHIP_LIMIT
+                    ? segments.slice(0, MONTH_CHIP_LIMIT - 1)
+                    : segments;
+                const firstHidden = segments[visible.length];
+                const more = segments.length - visible.length;
+                const dateLabel = day.toLocaleDateString(undefined, {
+                  weekday: "long",
+                  month: "long",
+                  day: "numeric",
+                });
+                const outside = day.getMonth() !== anchor.getMonth();
+                return (
+                  <td
+                    key={day.getTime()}
+                    className={`calendar-day${outside ? " calendar-day-outside" : ""}${sameDay(day, today) ? " calendar-day-today" : ""}`}
+                  >
+                    <span className="calendar-day-number">
+                      <time
+                        dateTime={`${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`}
+                        aria-label={dateLabel}
+                        aria-current={sameDay(day, today) ? "date" : undefined}
+                      >
+                        {day.getDate()}
+                      </time>
+                    </span>
+                    <ul className="calendar-day-events">
+                      {visible.map(({ meeting, start }) => (
+                        <li key={meeting.id}>
+                          <button
+                            type="button"
+                            className={`calendar-chip status-${meeting.status ?? "scheduled"}`}
+                            onClick={(event) =>
+                              onSelect(meeting, event.currentTarget)
+                            }
+                            aria-label={meetingLabel(meeting)}
+                            title={meetingLabel(meeting)}
+                          >
+                            {sameDay(start, day) && (
+                              <span className="calendar-chip-time">
+                                {start.toLocaleTimeString(
+                                  undefined,
+                                  timeFormat,
+                                )}
+                              </span>
+                            )}
+                            <span className="calendar-chip-title">
+                              {meeting.title}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                    {firstHidden && (
                       <button
                         type="button"
-                        className={`calendar-chip status-${meeting.status ?? "scheduled"}`}
-                        onClick={() => onSelect(meeting)}
-                        aria-label={meetingLabel(meeting)}
+                        className="calendar-more"
+                        aria-label={`+${more} more meetings on ${dateLabel}`}
+                        onClick={() => onShowWeek(day, firstHidden.meeting)}
                       >
-                        {sameDay(start, day) && (
-                          <span className="calendar-chip-time">
-                            {start.toLocaleTimeString(undefined, timeFormat)}
-                          </span>
-                        )}
-                        <span className="calendar-chip-title">
-                          {meeting.title}
-                        </span>
+                        +{more} more
                       </button>
-                    </li>
-                  ))}
-              </ul>
-              {hidden > 0 && (
-                <button
-                  type="button"
-                  className="calendar-more"
-                  onClick={() => onShowWeek(day)}
-                >
-                  +{hidden + 1} more
-                </button>
-              )}
-            </div>
-          );
-        })}
-      </div>
+                    )}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -300,25 +406,101 @@ function WeekGrid({
 }: {
   meetings: MeetingSummary[];
   anchor: Date;
-  onSelect: (meeting: MeetingSummary) => void;
+  onSelect: (meeting: MeetingSummary, trigger: HTMLButtonElement) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
+  const narrow = useSyncExternalStore(
+    watchWeekWidth,
+    isNarrowWeek,
+    initialWeekWidth,
+  );
+  const [layout, setLayout] = useState<"grid" | "agenda">("grid");
+  const agenda = narrow && layout === "agenda";
   const first = startOfWeek(anchor);
-  const days = Array.from({ length: 7 }, (_, index) => addDays(first, index));
+  const days = Array.from({ length: 7 }, (_, index) => {
+    const day = addDays(first, index);
+    return { day, segments: placeSegments(segmentsForDay(meetings, day)) };
+  });
+  const dayWidths = days.map(({ segments }) => {
+    const lanes = Math.max(1, ...segments.map(({ columns }) => columns));
+    return `max(var(--calendar-min-day, 0px), ${lanes === 1 ? 0 : lanes * 48 + 1}px)`;
+  });
+  const empty = days.every(({ segments }) => segments.length === 0);
   const now = new Date();
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  useEffect(() => {
-    if (scroller.current) {
-      scroller.current.scrollTop = FIRST_VISIBLE_HOUR * HOUR_HEIGHT;
+  useLayoutEffect(() => {
+    if (!agenda && scroller.current) {
+      scroller.current.scrollTop = MORNING * HOUR_HEIGHT;
     }
-  }, []);
-  const hours = Array.from({ length: 24 }, (_, hour) => hour);
+  }, [anchor, agenda]);
   return (
-    <div className="calendar-week">
-      <div className="calendar-week-inner">
+    <div className={`calendar-week${agenda ? " calendar-week-agenda" : ""}`}>
+      <div
+        className="view-toggle calendar-week-layout"
+        role="group"
+        aria-label="Week layout"
+      >
+        <button
+          type="button"
+          aria-pressed={!agenda}
+          onClick={() => setLayout("grid")}
+        >
+          Time grid
+        </button>
+        <button
+          type="button"
+          aria-pressed={agenda}
+          onClick={() => setLayout("agenda")}
+        >
+          Agenda
+        </button>
+      </div>
+      {empty && <p className="calendar-empty">No meetings this week.</p>}
+      <div
+        className="calendar-week-inner"
+        ref={scroller}
+        style={
+          {
+            "--calendar-week-columns": dayWidths
+              .map((width) => `minmax(${width}, 1fr)`)
+              .join(" "),
+            "--calendar-week-min-width": `calc(var(--calendar-time-column) + ${dayWidths.join(" + ")})`,
+          } as CSSProperties
+        }
+        tabIndex={agenda ? undefined : 0}
+        role={agenda ? undefined : "region"}
+        aria-label={agenda ? undefined : "Week time grid"}
+        onKeyDown={(event) => {
+          if (
+            agenda ||
+            event.target !== event.currentTarget ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            (event.key !== "Home" && event.key !== "End")
+          )
+            return;
+          event.preventDefault();
+          event.currentTarget.scrollTo({
+            top: event.key === "Home" ? 0 : event.currentTarget.scrollHeight,
+            behavior: "instant",
+          });
+        }}
+        onFocus={(event) => {
+          if (
+            !agenda &&
+            event.target.matches(".calendar-event:focus-visible")
+          ) {
+            event.target.scrollIntoView({
+              block: "nearest",
+              inline: "nearest",
+            });
+          }
+        }}
+      >
         <div className="calendar-week-header">
           <span aria-hidden="true" />
-          {days.map((day) => (
+          {days.map(({ day }) => (
             <span
               key={day.getTime()}
               className={sameDay(day, now) ? "calendar-week-today" : undefined}
@@ -332,23 +514,25 @@ function WeekGrid({
         </div>
         <div
           className="calendar-week-body"
-          ref={scroller}
-          style={{ "--hour-height": `${HOUR_HEIGHT}px` } as CSSProperties}
+          style={
+            {
+              "--hour-height": `${HOUR_HEIGHT}px`,
+              "--week-hours": HOURS_PER_DAY,
+            } as CSSProperties
+          }
         >
           <div className="calendar-hours" aria-hidden="true">
-            {hours.map((hour) => (
+            {Array.from({ length: HOURS_PER_DAY }, (_, hour) => (
               <span key={hour}>
-                {hour === 0
-                  ? ""
-                  : new Date(2000, 0, 1, hour).toLocaleTimeString(undefined, {
-                      hour: "numeric",
-                    })}
+                {new Date(2000, 0, 1, hour).toLocaleTimeString(undefined, {
+                  hour: "numeric",
+                })}
               </span>
             ))}
           </div>
-          {days.map((day) => (
+          {days.map(({ day, segments }) => (
             <div
-              className="calendar-week-day"
+              className={`calendar-week-day${segments.length ? "" : " calendar-day-empty"}`}
               key={day.getTime()}
               aria-label={day.toLocaleDateString(undefined, {
                 weekday: "long",
@@ -357,30 +541,45 @@ function WeekGrid({
               })}
               role="group"
             >
-              {placeSegments(segmentsForDay(meetings, day)).map((segment) => {
-                const height = Math.max(
-                  ((segment.bottom - segment.top) / 60) * HOUR_HEIGHT,
-                  20,
-                );
+              <h4 className="calendar-agenda-day">
+                {day.toLocaleDateString(undefined, {
+                  weekday: "long",
+                  month: "short",
+                  day: "numeric",
+                })}
+              </h4>
+              {segments.map((segment) => {
+                const height =
+                  ((segment.bottom - segment.top) / 60) * HOUR_HEIGHT;
                 return (
                   <button
                     type="button"
                     key={segment.meeting.id}
+                    id={eventId(day, segment.meeting)}
                     className={`calendar-event status-${segment.meeting.status ?? "scheduled"}${height < 40 ? " calendar-event-short" : ""}`}
-                    style={{
-                      top: (segment.top / 60) * HOUR_HEIGHT,
-                      height,
-                      left: `calc(${(segment.column / segment.columns) * 100}% + 2px)`,
-                      width: `calc(${100 / segment.columns}% - 4px)`,
-                    }}
-                    onClick={() => onSelect(segment.meeting)}
+                    style={
+                      {
+                        "--event-top": `${(segment.top / 60) * HOUR_HEIGHT}px`,
+                        "--event-height": `${height}px`,
+                        "--event-left": `calc(${(segment.column / segment.columns) * 100}% + 2px)`,
+                        "--event-width": `calc(${100 / segment.columns}% - 4px)`,
+                      } as CSSProperties
+                    }
+                    onClick={(event) =>
+                      onSelect(segment.meeting, event.currentTarget)
+                    }
                     aria-label={meetingLabel(segment.meeting)}
+                    title={meetingLabel(segment.meeting)}
                   >
                     <span className="calendar-event-title">
                       {segment.meeting.title}
                     </span>
                     <span className="calendar-event-time">
-                      {formatRange(segment.start, segment.end)}
+                      {segmentTime(segment, day)}
+                      <span className="calendar-agenda-status">
+                        {" "}
+                        · {statusLabel(segment.meeting.status)}
+                      </span>
                     </span>
                   </button>
                 );
@@ -490,14 +689,17 @@ function MeetingPreview({
             </div>
             <div className="calendar-preview-stats">
               <span>
-                <strong>{details.decisions.length}</strong> decisions
+                <strong>{details.decisions.length}</strong>{" "}
+                {details.decisions.length === 1 ? "decision" : "decisions"}
               </span>
               <span>
-                <strong>{openItems}</strong> open action items
+                <strong>{openItems}</strong>{" "}
+                {openItems === 1 ? "open action item" : "open action items"}
               </span>
               {details.recordings && (
                 <span>
-                  <strong>{details.recordings.length}</strong> recordings
+                  <strong>{details.recordings.length}</strong>{" "}
+                  {details.recordings.length === 1 ? "recording" : "recordings"}
                 </span>
               )}
             </div>

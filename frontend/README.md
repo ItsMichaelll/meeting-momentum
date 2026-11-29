@@ -68,10 +68,12 @@ Only the meeting's owner can add or edit decisions; the API enforces this and re
 
 ### Recordings
 
-Owners can attach an MP4 recording (up to 2 GB) in two places: the optional
-**Recording** field in **New meeting**, or **Upload recording** on the meeting's
-details page. The file goes straight from the browser to the private media
-bucket, with a progress bar; keep the page open until it finishes. Participants
+Owners can attach an MP4 recording up to 2 GB. In **New meeting**, select
+**Completed** to show the optional **Recording** field. The upload starts
+after the meeting is created. Owners can also select **Upload recording** on an
+existing meeting's details page. The file goes straight from the browser to
+the private media bucket. A progress bar tracks the upload while you use the
+app. Keep the browser tab open until it finishes. Participants
 see the uploaded recordings list. If the upload fails after a meeting is
 created, the meeting is kept and the recording can be uploaded again from its
 details page. Deleting a meeting also deletes its recordings.

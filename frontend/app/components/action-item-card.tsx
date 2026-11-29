@@ -1,7 +1,8 @@
 "use client";
 
+import { PendingLabel } from "./pending-label";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   fetchMeeting,
   updateActionItem,
@@ -12,7 +13,8 @@ import {
 } from "../lib/api";
 import { dueLabel, isOverdue } from "../lib/action-items";
 import { ActionItemForm } from "./action-item-form";
-import { MeetingDialog } from "./meeting-dialog";
+import { Icon } from "./icons";
+import { MeetingDialog, MeetingDialogTrigger } from "./meeting-dialog";
 
 const dateTime = (value: string) =>
   new Date(value).toLocaleString(undefined, {
@@ -32,23 +34,58 @@ export function ActionItemCard({
   item,
   now,
   showMeeting = false,
+  inMeeting = false,
   people,
   onChange,
 }: {
   item: ActionItem;
   now: number;
   showMeeting?: boolean;
+  inMeeting?: boolean;
   // The meeting's participants, when already loaded; otherwise editing
   // loads them.
   people?: User[];
   onChange: (item: ActionItem) => void;
 }) {
-  const [updating, setUpdating] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const busy = useRef(false);
+  const errorMessage = useRef<HTMLParagraphElement>(null);
+  const title = useRef<HTMLElement>(null);
+  const keepItem = useRef<HTMLButtonElement>(null);
+  const editTrigger = useRef<HTMLButtonElement>(null);
+  const restoreEditFocus = useRef(false);
+  const focusAfterStatusChange = useRef<ActionItemStatus | null>(null);
   const overdue = isOverdue(item, now);
+  const Title = inMeeting ? "h3" : "p";
+  const showUpdated = !inMeeting || item.updatedAt !== item.createdAt;
+
+  useLayoutEffect(() => {
+    if ((inMeeting || cancelling) && error && !pending)
+      errorMessage.current?.focus();
+    if (!cancelling && !pending && focusAfterStatusChange.current) {
+      const status = focusAfterStatusChange.current;
+      focusAfterStatusChange.current = null;
+      if (item.status === status) title.current?.focus();
+    }
+  }, [cancelling, error, inMeeting, item.status, pending]);
+  useLayoutEffect(() => {
+    if (cancelling) keepItem.current?.focus();
+  }, [cancelling]);
+
+  useLayoutEffect(() => {
+    if (!editing && restoreEditFocus.current) {
+      restoreEditFocus.current = false;
+      editTrigger.current?.focus();
+    }
+  }, [editing]);
+
+  function closeCancellation() {
+    setError("");
+    setCancelling(false);
+  }
 
   async function save(changes: ActionItemChanges) {
     if (busy.current) return false;
@@ -68,6 +105,12 @@ export function ActionItemCard({
     }
   }
 
+  async function changeStatus(status: ActionItemStatus) {
+    if (busy.current) return;
+    focusAfterStatusChange.current = status;
+    if ((await save({ status })) && cancelling) setCancelling(false);
+  }
+
   return (
     <article
       className={`action-item${overdue ? " action-item-overdue" : ""}`}
@@ -75,14 +118,24 @@ export function ActionItemCard({
       aria-busy={pending}
     >
       <div className="meeting-item-heading">
-        <p id={`action-${item.id}`} className="meeting-text action-item-title">
+        <Title
+          id={`action-${item.id}`}
+          className="meeting-text action-item-title"
+          tabIndex={-1}
+          ref={(node) => {
+            title.current = node;
+          }}
+        >
           {item.description}
-        </p>
+        </Title>
         <div className="action-item-badges">
           {overdue && (
             <span className="meeting-status status-overdue">Overdue</span>
           )}
-          <span className={`meeting-status status-${item.status}`}>
+          <span
+            className={`meeting-status status-${item.status}`}
+            aria-live="polite"
+          >
             {actionStatusLabel(item.status)}
           </span>
         </div>
@@ -103,7 +156,7 @@ export function ActionItemCard({
             {item.assignedToMe && " (you)"}
           </dd>
         </div>
-        <div>
+        <div className="action-item-due">
           <dt>Due</dt>
           <dd>
             <time dateTime={item.dueAt}>{dateTime(item.dueAt)}</time>
@@ -136,7 +189,7 @@ export function ActionItemCard({
             )}
           </dd>
         </div>
-        {item.updatedAt && (
+        {showUpdated && item.updatedAt && (
           <div>
             <dt>Last updated</dt>
             <dd>
@@ -153,109 +206,127 @@ export function ActionItemCard({
           </div>
         )}
       </dl>
-      {item.progressNotes && !updating && (
+      {item.progressNotes && (
         <div className="action-item-notes">
           <h4>Progress notes</h4>
           <p className="meeting-text">{item.progressNotes}</p>
         </div>
       )}
-      {updating ? (
-        <ProgressForm
-          item={item}
-          pending={pending}
-          onSave={async (changes) => {
-            if (await save(changes)) setUpdating(false);
-          }}
-          onCancel={() => {
-            setUpdating(false);
-            setError("");
-          }}
-        />
-      ) : (
-        (item.canUpdateProgress || item.canManage) && (
-          <div className="action-item-actions">
-            {item.canUpdateProgress && (
-              <>
-                {item.status === "completed" ? (
-                  <button
-                    type="button"
-                    className="button button-quiet"
-                    disabled={pending}
-                    onClick={() => void save({ status: "in_progress" })}
-                  >
-                    Reopen
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="button button-primary"
-                    disabled={pending}
-                    onClick={() => void save({ status: "completed" })}
-                  >
-                    Mark complete
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  disabled={pending}
-                  onClick={() => {
-                    setError("");
-                    setUpdating(true);
-                  }}
-                >
-                  Update progress
-                </button>
-              </>
-            )}
-            {item.canManage && (
-              <>
-                <button
-                  type="button"
-                  className="button button-quiet"
-                  disabled={pending}
-                  onClick={() => {
-                    setError("");
-                    setEditing(true);
-                  }}
-                >
-                  Edit
-                </button>
-                {item.status === "cancelled" ? (
-                  <button
-                    type="button"
-                    className="button button-quiet"
-                    disabled={pending}
-                    onClick={() => void save({ status: "open" })}
-                  >
-                    Restore
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="button button-quiet action-item-cancel"
-                    disabled={pending}
-                    onClick={() => {
-                      if (
-                        window.confirm(
-                          `Cancel “${item.description}”? It will no longer count toward ${item.assigneeName}'s progress.`,
-                        )
-                      )
-                        void save({ status: "cancelled" });
-                    }}
-                  >
-                    Cancel item
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        )
+      {(item.canUpdateProgress || item.canManage) && (
+        <div className="action-item-actions">
+          {item.canUpdateProgress &&
+            (item.status === "completed" ? (
+              <button
+                type="button"
+                className={
+                  inMeeting ? "button button-secondary" : "button button-quiet"
+                }
+                disabled={pending}
+                onClick={() => void changeStatus("in_progress")}
+              >
+                {inMeeting ? "Reopen item" : "Reopen"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={pending}
+                onClick={() => void changeStatus("completed")}
+              >
+                {inMeeting && <Icon name="check" size={16} />}
+                Mark complete
+              </button>
+            ))}
+          <MeetingDialogTrigger
+            className="button button-secondary"
+            ref={editTrigger}
+            disabled={pending}
+            onClick={() => {
+              setError("");
+              setEditing(true);
+            }}
+          >
+            <Icon name="pencil" size={16} />
+            Edit item
+          </MeetingDialogTrigger>
+          {item.canManage &&
+            (item.status === "cancelled" ? (
+              <button
+                type="button"
+                className={
+                  inMeeting ? "button button-secondary" : "button button-quiet"
+                }
+                disabled={pending}
+                onClick={() => void changeStatus("open")}
+              >
+                {inMeeting ? "Restore item" : "Restore"}
+              </button>
+            ) : (
+              <MeetingDialogTrigger
+                className="button button-quiet action-item-cancel"
+                disabled={pending}
+                onClick={() => {
+                  setError("");
+                  setCancelling(true);
+                }}
+              >
+                Cancel item
+              </MeetingDialogTrigger>
+            ))}
+        </div>
       )}
-      {error && (
-        <p className="auth-alert" role="alert">
+      {error && !cancelling && (
+        <p
+          className="auth-alert action-item-error"
+          role="alert"
+          ref={errorMessage}
+          tabIndex={inMeeting ? -1 : undefined}
+        >
           {error}
         </p>
+      )}
+      {cancelling && (
+        <MeetingDialog
+          title="Cancel action item?"
+          closeLabel="Close cancellation"
+          pending={pending}
+          onClose={closeCancellation}
+        >
+          <div className="action-item-cancel-confirmation" aria-busy={pending}>
+            <p>
+              “{item.description}” will stop counting toward{" "}
+              {item.assignedToMe ? "your" : `${item.assigneeName}’s`} progress.
+            </p>
+            {error && (
+              <p className="auth-alert" ref={errorMessage} tabIndex={-1}>
+                {error}
+              </p>
+            )}
+            <div className="meeting-manage-actions">
+              <button
+                type="button"
+                className="button button-secondary"
+                disabled={pending}
+                ref={keepItem}
+                onClick={closeCancellation}
+              >
+                Keep item
+              </button>
+              <button
+                type="button"
+                className="button button-danger"
+                disabled={pending}
+                onClick={() => void changeStatus("cancelled")}
+              >
+                <PendingLabel
+                  label="Cancel item"
+                  pending={pending}
+                  pendingLabel="Cancelling…"
+                />
+              </button>
+            </div>
+          </div>
+        </MeetingDialog>
       )}
       {editing && (
         <EditActionItemDialog
@@ -263,6 +334,7 @@ export function ActionItemCard({
           people={people}
           onClose={() => setEditing(false)}
           onSaved={(updated) => {
+            restoreEditFocus.current = true;
             onChange(updated);
             setEditing(false);
           }}
@@ -315,81 +387,6 @@ function ReminderStatusText({ item }: { item: ActionItem }) {
   }
 }
 
-function ProgressForm({
-  item,
-  pending,
-  onSave,
-  onCancel,
-}: {
-  item: ActionItem;
-  pending: boolean;
-  onSave: (changes: ActionItemChanges) => Promise<void>;
-  onCancel: () => void;
-}) {
-  const [status, setStatus] = useState<ActionItemStatus>(item.status);
-  const [notes, setNotes] = useState(item.progressNotes);
-  const statusId = `action-status-${item.id}`;
-  const notesId = `action-notes-${item.id}`;
-  return (
-    <form
-      className="auth-form action-progress-form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const changes: ActionItemChanges = {};
-        if (status !== item.status) changes.status = status;
-        if (notes !== item.progressNotes) changes.progressNotes = notes;
-        if (Object.keys(changes).length === 0) onCancel();
-        else void onSave(changes);
-      }}
-    >
-      <fieldset disabled={pending}>
-        <div className="auth-field">
-          <label htmlFor={statusId}>Status</label>
-          <select
-            id={statusId}
-            value={status}
-            onChange={(event) =>
-              setStatus(event.target.value as ActionItemStatus)
-            }
-          >
-            <option value="open">Open</option>
-            <option value="in_progress">In progress</option>
-            <option value="completed">Completed</option>
-          </select>
-        </div>
-        <div className="auth-field">
-          <label htmlFor={notesId}>Progress notes</label>
-          <textarea
-            id={notesId}
-            value={notes}
-            rows={3}
-            maxLength={20000}
-            placeholder="What's done, what's next, anything blocking?"
-            onChange={(event) => setNotes(event.target.value)}
-          />
-        </div>
-      </fieldset>
-      <div className="meeting-form-actions">
-        <button
-          type="button"
-          className="button button-quiet"
-          disabled={pending}
-          onClick={onCancel}
-        >
-          Cancel
-        </button>
-        <button
-          type="submit"
-          className="button button-primary"
-          disabled={pending}
-        >
-          {pending ? "Saving…" : "Save progress"}
-        </button>
-      </div>
-    </form>
-  );
-}
-
 function EditActionItemDialog({
   item,
   people,
@@ -402,49 +399,61 @@ function EditActionItemDialog({
   onSaved: (item: ActionItem) => void;
 }) {
   const [pending, setPending] = useState(false);
-  const [loaded, setLoaded] = useState<User[] | null>(people ?? null);
-  const [loadError, setLoadError] = useState("");
+  const [loaded, setLoaded] = useState<User[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const participants = people ?? loaded;
+  const needsParticipants = item.canManage && !participants;
   useEffect(() => {
-    if (people) return;
+    if (people || !item.canManage) return;
     const controller = new AbortController();
     fetchMeeting(item.meetingId, controller.signal).then(
       (data) => setLoaded(data.meeting.participants),
-      (error) => {
-        if (!controller.signal.aborted)
-          setLoadError(
-            error instanceof Error ? error.message : "Please try again.",
-          );
+      () => {
+        if (!controller.signal.aborted) setLoadFailed(true);
       },
     );
     return () => controller.abort();
-  }, [people, item.meetingId]);
+  }, [people, item.canManage, item.meetingId, loadAttempt]);
   return (
     <MeetingDialog title="Edit action item" pending={pending} onClose={onClose}>
-      {loaded ? (
-        <ActionItemForm
-          initial={item}
-          people={loaded}
-          submitLabel="Save changes"
-          onPendingChange={setPending}
-          onCancel={onClose}
-          onSave={async (changes) => {
-            if (Object.keys(changes).length === 0) {
-              onClose();
-              return;
-            }
-            const data = await updateActionItem(item.id, changes);
-            onSaved(data.actionItem);
-          }}
-        />
-      ) : loadError ? (
-        <p className="auth-alert" role="alert">
-          {loadError}
-        </p>
-      ) : (
-        <p className="meeting-empty-copy" role="status">
-          Loading participants…
-        </p>
-      )}
+      <ActionItemForm
+        initial={item}
+        editProgress
+        people={participants}
+        participantsNotice={
+          needsParticipants &&
+          (loadFailed ? (
+            <div className="auth-alert">
+              <p role="alert">
+                Participants couldn’t load. Retry to change the assignee.
+              </p>
+              <button
+                type="button"
+                className="button button-quiet"
+                onClick={(event) => {
+                  event.currentTarget.form?.querySelector("textarea")?.focus();
+                  setLoadFailed(false);
+                  setLoadAttempt((attempt) => attempt + 1);
+                }}
+              >
+                Retry loading participants
+              </button>
+            </div>
+          ) : (
+            <p className="auth-hint" role="status">
+              Loading participants…
+            </p>
+          ))
+        }
+        submitLabel="Save changes"
+        onPendingChange={setPending}
+        onCancel={onClose}
+        onSave={async (changes) => {
+          const data = await updateActionItem(item.id, changes);
+          onSaved(data.actionItem);
+        }}
+      />
     </MeetingDialog>
   );
 }
