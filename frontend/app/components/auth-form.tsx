@@ -2,7 +2,13 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   confirmSignUp,
   resendSignUpCode,
@@ -52,26 +58,48 @@ export function AuthForm({ mode }: { mode: Mode }) {
   const [confirming, setConfirming] = useState(false);
   const [complete, setComplete] = useState(false);
   const [pending, setPending] = useState(false);
-  const busy = useRef(false);
+  const operation = useRef<AbortController | null>(null);
+  useLayoutEffect(
+    () => () => {
+      operation.current?.abort();
+      operation.current = null;
+    },
+    [mode],
+  );
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [codeSent, setCodeSent] = useState(true);
+  const codeField = useRef<HTMLInputElement>(null);
+  const completedHeading = useRef<HTMLHeadingElement>(null);
+  const passwordField = useRef<HTMLInputElement>(null);
+  const returningToSignIn = useRef(false);
+  useEffect(() => {
+    if (complete) completedHeading.current?.focus();
+    else if (confirming) codeField.current?.focus();
+    else if (returningToSignIn.current) {
+      returningToSignIn.current = false;
+      passwordField.current?.focus();
+    }
+  }, [confirming, complete]);
 
-  async function run(action: () => Promise<void>) {
-    if (busy.current) return;
-    busy.current = true;
+  async function run(action: (signal: AbortSignal) => Promise<void>) {
+    if (operation.current) return;
+    const request = new AbortController();
+    operation.current = request;
     setPending(true);
     setError("");
     setNotice("");
     try {
       await configureAuth();
-      await action();
+      if (!request.signal.aborted) await action(request.signal);
     } catch (err) {
-      setError(message(err));
+      if (!request.signal.aborted) setError(message(err));
     } finally {
-      busy.current = false;
-      setPending(false);
+      if (operation.current === request) {
+        operation.current = null;
+        setPending(false);
+      }
     }
   }
 
@@ -100,14 +128,21 @@ export function AuthForm({ mode }: { mode: Mode }) {
     }
     setFieldErrors(errors);
     setError("");
-    if (Object.keys(errors).length) return;
-    void run(async () => {
+    if (Object.keys(errors).length) {
+      const form = event.currentTarget;
+      requestAnimationFrame(() =>
+        form.querySelector<HTMLInputElement>('[aria-invalid="true"]')?.focus(),
+      );
+      return;
+    }
+    void run(async (signal) => {
       const username = email.trim();
       if (confirming) {
         const result = await confirmSignUp({
           username,
           confirmationCode: code.trim(),
         });
+        if (signal.aborted) return;
         if (!result.isSignUpComplete)
           throw new Error("Confirmation incomplete");
         setComplete(true);
@@ -118,6 +153,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
           password,
           options: { userAttributes: { name: name.trim(), email: username } },
         });
+        if (signal.aborted) return;
         setPassword("");
         if (result.nextStep.signUpStep === "CONFIRM_SIGN_UP")
           setConfirming(true);
@@ -125,6 +161,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
         else throw new Error("Unexpected signup step");
       } else {
         const result = await signIn({ username, password });
+        if (signal.aborted) return;
         if (result.isSignedIn) {
           window.dispatchEvent(new Event("auth-change"));
           router.push("/meetings/");
@@ -132,10 +169,11 @@ export function AuthForm({ mode }: { mode: Mode }) {
           setPassword("");
           setCodeSent(false);
           setConfirming(true);
-        } else
-          throw new Error(
-            "Additional sign-in steps are required. Contact your administrator.",
+        } else {
+          setError(
+            "Your account requires another sign-in step. Contact your administrator for access.",
           );
+        }
       }
     });
   }
@@ -147,22 +185,21 @@ export function AuthForm({ mode }: { mode: Mode }) {
       : mode === "register"
         ? "Welcome!"
         : "Welcome back!";
+  const intro = complete
+    ? null
+    : confirming
+      ? codeSent
+        ? `We sent a confirmation code to ${email}. Enter it now to complete your registration.`
+        : `Your account needs email confirmation. Enter the code sent to ${email}, or request a new one.`
+      : mode === "register"
+        ? "Create an account today to start organizing your meetings and tracking your action items."
+        : null;
   return (
     <main id="main-content" className="auth-page page-width">
       <div className="auth-intro">
         <span className="auth-kicker">MEETING MOMENTUM</span>
         <h1>{title}</h1>
-        <p>
-          {complete
-            ? "Your account is ready. Sign in now to get started."
-            : confirming
-              ? codeSent
-                ? `We sent a confirmation code to ${email}. Enter it now to complete your registration.`
-                : `Your account needs email confirmation. Enter the code sent to ${email}, or request a new one.`
-              : mode === "register"
-                ? "Create an account today to start organizing your meetings and tracking your action items."
-                : "Sign in and continue where you left off."}
-        </p>
+        {intro && <p>{intro}</p>}
         <div className="auth-intro-line" aria-hidden="true" />
       </div>
       <section className="auth-card" aria-label={title}>
@@ -171,14 +208,30 @@ export function AuthForm({ mode }: { mode: Mode }) {
             <div className="auth-success-icon" aria-hidden="true">
               ✓
             </div>
-            <h2>Registration complete</h2>
-            <p className="auth-card-copy">Your email has been verified.</p>
-            <Link
-              className="button button-primary auth-submit"
-              href="/sign-in/"
-            >
-              Continue to sign in <span aria-hidden="true">→</span>
-            </Link>
+            <h2 ref={completedHeading} tabIndex={-1}>
+              Registration complete
+            </h2>
+            {mode === "sign-in" ? (
+              <button
+                type="button"
+                className="button button-primary auth-submit"
+                onClick={() => {
+                  returningToSignIn.current = true;
+                  setCode("");
+                  setComplete(false);
+                  setConfirming(false);
+                }}
+              >
+                Continue to sign in <span aria-hidden="true">→</span>
+              </button>
+            ) : (
+              <Link
+                className="button button-primary auth-submit"
+                href="/sign-in/"
+              >
+                Continue to sign in <span aria-hidden="true">→</span>
+              </Link>
+            )}
           </>
         ) : (
           <>
@@ -189,21 +242,20 @@ export function AuthForm({ mode }: { mode: Mode }) {
                   ? "Create an account"
                   : "Sign in"}
             </h2>
-            <p className="auth-card-copy">
-              {confirming
-                ? "Enter the code from your inbox."
-                : mode === "register"
+            {!confirming && (
+              <p className="auth-card-copy">
+                {mode === "register"
                   ? "Already a member?"
                   : "Not a member yet?"}{" "}
-              {!confirming && (
                 <Link
                   className="auth-text-link"
                   href={mode === "register" ? "/sign-in/" : "/register/"}
+                  onNavigate={() => operation.current?.abort()}
                 >
                   {mode === "register" ? "Sign in" : "Create an account"}
                 </Link>
-              )}
-            </p>
+              </p>
+            )}
             <form onSubmit={submit} className="auth-form" noValidate>
               {mode === "register" && !confirming && (
                 <div className="auth-field">
@@ -263,6 +315,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
                   <label htmlFor="code">Confirmation code</label>
                   <input
                     id="code"
+                    ref={codeField}
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     required
@@ -289,6 +342,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
                   <label htmlFor="password">Password</label>
                   <input
                     id="password"
+                    ref={passwordField}
                     type="password"
                     autoComplete={
                       mode === "register" ? "new-password" : "current-password"
@@ -358,8 +412,9 @@ export function AuthForm({ mode }: { mode: Mode }) {
                   disabled={pending}
                   type="button"
                   onClick={() =>
-                    void run(async () => {
+                    void run(async (signal) => {
                       await resendSignUpCode({ username: email.trim() });
+                      if (signal.aborted) return;
                       setCodeSent(true);
                       setNotice(
                         "A new code is on its way. Check your inbox and spam folder.",

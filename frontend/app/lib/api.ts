@@ -30,13 +30,22 @@ async function fetchService(url: string | URL, options: RequestInit) {
   }
 }
 
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 async function request(path: string, options: RequestInit = {}) {
   await configureAuth();
   const session = await fetchAuthSession();
   options.signal?.throwIfAborted();
   const token = session.tokens?.idToken?.toString();
   if (!token)
-    throw new Error("Your session has expired. Please sign in again.");
+    throw new ApiError(401, "Your session has expired. Please sign in again.");
 
   let apiUrl = process.env.NEXT_PUBLIC_MEETINGS_API_URL;
   if (!apiUrl) {
@@ -67,14 +76,15 @@ async function request(path: string, options: RequestInit = {}) {
     },
   });
   if (response.status === 401)
-    throw new Error("Your session has expired. Please sign in again.");
+    throw new ApiError(401, "Your session has expired. Please sign in again.");
   if (!response.ok) {
     const fallback =
       response.status === 403
         ? "You don't have permission to make that change."
         : "We couldn't complete that request. Please try again.";
     const data = await response.json().catch(() => null);
-    throw new Error(
+    throw new ApiError(
+      response.status,
       typeof data?.message === "string" ? data.message : fallback,
     );
   }
@@ -313,7 +323,9 @@ export const MAX_RECORDING_BYTES = 2 * 1024 ** 3;
 export function recordingProblem(file: File): string | null {
   if (!/\.mp4$/i.test(file.name) || (file.type && file.type !== "video/mp4"))
     return "Choose an MP4 video file.";
-  if (file.size === 0 || file.size > MAX_RECORDING_BYTES)
+  if (file.size === 0)
+    return "This file is empty. Choose another MP4 recording.";
+  if (file.size > MAX_RECORDING_BYTES)
     return "Choose an MP4 recording up to 2 GB.";
   return null;
 }
@@ -326,7 +338,9 @@ function sendToStorage(
   upload: UploadForm,
   file: File,
   onProgress?: (percent: number) => void,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const form = new FormData();
   for (const [name, value] of Object.entries(upload.fields))
     form.append(name, value);
@@ -334,21 +348,40 @@ function sendToStorage(
   return new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", upload.url);
+    const abort = () => xhr.abort();
+    function finish(error?: unknown) {
+      signal?.removeEventListener("abort", abort);
+      xhr.upload.onprogress = null;
+      xhr.onload = null;
+      xhr.onerror = null;
+      xhr.onabort = null;
+      if (error === undefined) resolve();
+      else reject(error);
+    }
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable)
         onProgress?.(Math.round((event.loaded / event.total) * 100));
     };
     xhr.onload = () =>
       xhr.status >= 200 && xhr.status < 300
-        ? resolve()
-        : reject(new Error("The recording upload failed. Please try again."));
+        ? finish()
+        : finish(new Error("The recording upload failed. Please try again."));
     xhr.onerror = () =>
-      reject(
+      finish(
         new Error(
           "The recording upload was interrupted. Check your connection and try again.",
         ),
       );
-    xhr.send(form);
+    xhr.onabort = () =>
+      finish(
+        signal?.reason ?? new DOMException("Upload aborted", "AbortError"),
+      );
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      xhr.send(form);
+    } catch (error) {
+      finish(error);
+    }
   });
 }
 
@@ -356,7 +389,9 @@ export async function uploadRecording(
   meetingId: string,
   file: File,
   onProgress?: (percent: number) => void,
+  signal?: AbortSignal,
 ): Promise<{ meeting: MeetingDetails }> {
+  signal?.throwIfAborted();
   const problem = recordingProblem(file);
   if (problem) throw new Error(problem);
   const path = `/meetings/${encodeURIComponent(meetingId)}/recordings`;
@@ -364,6 +399,7 @@ export async function uploadRecording(
     path,
     {
       method: "POST",
+      signal,
       body: JSON.stringify({
         fileName: file.name,
         contentType: "video/mp4",
@@ -371,9 +407,11 @@ export async function uploadRecording(
       }),
     },
   );
-  await sendToStorage(started.upload, file, onProgress);
+  await sendToStorage(started.upload, file, onProgress, signal);
+  signal?.throwIfAborted();
   return request(`${path}/${encodeURIComponent(started.recordingId)}`, {
     method: "PATCH",
+    signal,
   });
 }
 

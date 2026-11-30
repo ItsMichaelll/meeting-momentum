@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useState } from "react";
+import { flushSync } from "react-dom";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { fetchActionItems, type ActionItem } from "../lib/api";
 import {
   dueLabel,
@@ -13,6 +14,7 @@ import {
 import { ActionItemCard } from "./action-item-card";
 import { AuthGate } from "./auth-gate";
 import { Icon } from "./icons";
+import { InPageLink } from "./in-page-link";
 
 type Tab = "assigned" | "created";
 const SOONEST_LIMIT = 5;
@@ -65,6 +67,22 @@ function ActionItemsView({
   const [tab, setTab] = useState<Tab>(
     assigned.length === 0 && created.length > 0 ? "created" : "assigned",
   );
+  const activeFilter = useRef<HTMLButtonElement>(null);
+  const restoreFilterFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (restoreFilterFocus.current) {
+      restoreFilterFocus.current = false;
+      activeFilter.current?.focus();
+    }
+  }, [items]);
+
+  function updateItem(item: ActionItem) {
+    const remainsVisible =
+      tab === "assigned" ? item.assignedToMe : item.createdByMe;
+    if (!remainsVisible) restoreFilterFocus.current = true;
+    onChange(item);
+  }
+
   const progress = progressSummary(assigned, now);
   const soonest = dueSoonest(assigned, SOONEST_LIMIT);
   const shown = sortForList(tab === "assigned" ? assigned : created);
@@ -100,7 +118,9 @@ function ActionItemsView({
                 aria-valuenow={progress.completed}
                 aria-valuetext={`${progress.completed} of ${progress.total} completed`}
               >
-                <span style={{ width: `${progress.percent}%` }} />
+                <span
+                  style={{ transform: `scaleX(${progress.percent / 100})` }}
+                />
               </div>
               <ul className="action-progress-counts">
                 <li>
@@ -127,7 +147,7 @@ function ActionItemsView({
           className="meeting-section"
           aria-labelledby="action-soonest-heading"
         >
-          <h2 id="action-soonest-heading">Due soonest</h2>
+          <h2 id="action-soonest-heading">Due soon</h2>
           {soonest.length ? (
             <ol className="action-soonest">
               {soonest.map((item) => (
@@ -135,21 +155,21 @@ function ActionItemsView({
                   key={item.id}
                   className={isOverdue(item, now) ? "is-overdue" : undefined}
                 >
-                  <a
-                    href={`#item-${item.id}`}
-                    onClick={(event) => {
-                      // The item is only in the list on the Assigned tab.
-                      event.preventDefault();
-                      setTab("assigned");
-                      requestAnimationFrame(() =>
-                        document
-                          .getElementById(`item-${item.id}`)
-                          ?.scrollIntoView({ block: "center" }),
-                      );
+                  <InPageLink
+                    targetId={`item-${item.id}`}
+                    context={tab}
+                    showTarget={() => {
+                      if (tab !== "assigned")
+                        flushSync(() => setTab("assigned"));
+                    }}
+                    restoreContext={(previous) => {
+                      if (previous === "assigned" || previous === "created") {
+                        flushSync(() => setTab(previous));
+                      }
                     }}
                   >
                     {item.description}
-                  </a>
+                  </InPageLink>
                   <span>
                     <time dateTime={item.dueAt}>{shortDate(item.dueAt)}</time>
                     {" · "}
@@ -180,6 +200,7 @@ function ActionItemsView({
               <button
                 type="button"
                 key={option.value}
+                ref={tab === option.value ? activeFilter : undefined}
                 aria-pressed={tab === option.value}
                 onClick={() => setTab(option.value)}
               >
@@ -192,12 +213,17 @@ function ActionItemsView({
         {shown.length ? (
           <ul className="meeting-list">
             {shown.map((item) => (
-              <li key={item.id} id={`item-${item.id}`}>
+              <li
+                key={item.id}
+                id={`item-${item.id}`}
+                tabIndex={-1}
+                aria-labelledby={`action-${item.id}`}
+              >
                 <ActionItemCard
                   item={item}
                   now={now}
                   showMeeting
-                  onChange={onChange}
+                  onChange={updateItem}
                 />
               </li>
             ))}

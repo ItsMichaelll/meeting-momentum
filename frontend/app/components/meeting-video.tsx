@@ -15,6 +15,7 @@ import {
   stopVideoRecording,
   type MeetingDetails,
 } from "../lib/api";
+import type { ApplyMeetingPatch } from "../lib/meeting-changes";
 
 // Chime reports call changes to the backend, so the page checks for them.
 const CALL_REFRESH_MS = 10_000;
@@ -62,7 +63,7 @@ export function MeetingVideo({
   onChange,
 }: {
   meeting: MeetingDetails;
-  onChange: (meeting: MeetingDetails) => void;
+  onChange: ApplyMeetingPatch;
 }) {
   const [audioVideo, setAudioVideo] = useState<AudioVideoFacade | null>(null);
   const [tiles, setTiles] = useState<Tile[]>([]);
@@ -120,13 +121,36 @@ export function MeetingVideo({
     [release],
   );
 
+  const applyVideoUpdate = useCallback(
+    (updated: MeetingDetails) => {
+      onChange((current) => {
+        const recordings = current.recordings ?? [];
+        const knownIds = new Set(recordings.map(({ id }) => id));
+        const newRecordings = updated.recordings?.filter(
+          ({ id }) => !knownIds.has(id),
+        );
+        return {
+          videoCall: updated.videoCall,
+          status: updated.status,
+          deleting: updated.deleting,
+          ...(newRecordings?.length
+            ? { recordings: [...recordings, ...newRecordings] }
+            : {}),
+        };
+      });
+    },
+    [onChange],
+  );
+
   const shouldRefresh = !meeting.deleting;
   useEffect(() => {
     if (!shouldRefresh) return;
     const controller = new AbortController();
     const timer = window.setInterval(() => {
       fetchMeeting(meeting.id, controller.signal)
-        .then((data) => onChange(data.meeting))
+        .then(({ meeting: updated }) => {
+          if (!controller.signal.aborted) applyVideoUpdate(updated);
+        })
         // A missed refresh is retried on the next interval.
         .catch(() => undefined);
     }, CALL_REFRESH_MS);
@@ -134,7 +158,7 @@ export function MeetingVideo({
       window.clearInterval(timer);
       controller.abort();
     };
-  }, [shouldRefresh, meeting.id, onChange]);
+  }, [shouldRefresh, meeting.id, applyVideoUpdate]);
 
   async function join() {
     if (joinAttempt.current) return;
@@ -213,7 +237,7 @@ export function MeetingVideo({
       av.start();
       setAudioVideo(av);
       const latest = await fetchMeeting(meeting.id);
-      if (!signal.aborted) onChange(latest.meeting);
+      if (!signal.aborted) applyVideoUpdate(latest.meeting);
     } catch (err) {
       if (signal.aborted) return;
       void release();
@@ -273,7 +297,7 @@ export function MeetingVideo({
     setError("");
     try {
       const data = await action();
-      onChange(data.meeting);
+      applyVideoUpdate(data.meeting);
       return true;
     } catch (err) {
       setError(message(err, "We couldn't update the video call."));

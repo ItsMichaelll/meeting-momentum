@@ -14,12 +14,12 @@ export default function Home() {
           </h1>
           <div className="hero-actions">
             <Link className="button button-primary" href="/meetings/">
-              View meetings
+              Meetings
               <Icon name="arrow" size={19} />
             </Link>
             <Link className="button button-quiet" href="/action-items/">
               Action items
-              <Icon name="arrow" size={18} />
+              <Icon name="arrow" size={19} />
             </Link>
           </div>
         </div>

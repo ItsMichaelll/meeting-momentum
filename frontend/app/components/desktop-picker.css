@@ -1,0 +1,99 @@
+.desktop-picker {
+  min-width: 0;
+  max-width: 100%;
+}
+.desktop-picker .desktop-picker-trigger {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding-inline-end: 36px;
+  overflow: hidden;
+  background-color: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.desktop-picker-trigger::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 13px;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+.desktop-picker-value {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desktop-picker-trigger[data-focus-visible] {
+  border-color: var(--field-focus, var(--focus));
+  outline: 2px solid var(--field-focus, var(--focus));
+  outline-offset: -2px;
+}
+.desktop-picker[data-invalid] {
+  --field-focus: var(--danger-text);
+}
+.desktop-picker[data-invalid] .desktop-picker-trigger {
+  border-color: var(--danger-line);
+}
+.desktop-picker-trigger[data-disabled] {
+  cursor: default;
+  opacity: 0.65;
+}
+.desktop-picker-panel {
+  z-index: 2;
+  min-width: var(--trigger-width);
+  max-width: calc(100vw - 16px);
+  max-height: min(18rem, var(--available-height, 50dvh));
+  padding: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--control-border);
+  border-radius: 9px;
+  background: var(--overlay, var(--surface));
+  color: var(--ink);
+  box-shadow: 0 6px 18px var(--dialog-shadow);
+}
+.desktop-picker-options {
+  outline: none;
+}
+.desktop-picker-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  color: var(--ink);
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.desktop-picker-option[data-selected] {
+  background: var(--blue-surface);
+  color: var(--blue-dark);
+  font-weight: 650;
+}
+.desktop-picker-option[data-hovered],
+.desktop-picker-option[data-focused] {
+  background: var(--blue-hover);
+  color: var(--ink);
+}
+.desktop-picker-option[data-focus-visible] {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.desktop-picker-option[data-disabled] {
+  background: var(--subtle);
+  color: var(--muted);
+  cursor: default;
+}

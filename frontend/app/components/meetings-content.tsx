@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchMeetings,
   fetchUsers,
@@ -10,10 +10,11 @@ import {
   type MeetingSummary,
   type User,
 } from "../lib/api";
+import { createMeetingWithRecording } from "../lib/new-meeting-recording";
 import { Icon } from "./icons";
 import { AuthGate } from "./auth-gate";
 import { MeetingForm } from "./meeting-form";
-import { MeetingDialog } from "./meeting-dialog";
+import { MeetingDialog, MeetingDialogTrigger } from "./meeting-dialog";
 import { MeetingSearch } from "./meeting-search";
 import { SuccessNotice } from "./success-notice";
 import { MeetingCalendar, type CalendarView } from "./meeting-calendar";
@@ -98,7 +99,11 @@ export function MeetingsContent() {
   const [pending, setPending] = useState(false);
   const [created, setCreated] = useState<MeetingSummary | null>(null);
   const [view, setView] = useState<MeetingsView>("list");
-  const [uploadStarted, setUploadStarted] = useState(false);
+  const newMeetingButton = useRef<HTMLButtonElement>(null);
+  const viewCreatedMeeting = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    if (created) viewCreatedMeeting.current?.focus();
+  }, [created]);
   const startUpload = useStartUpload();
   const prepare = useCallback(async (signal: AbortSignal) => {
     const [data, users] = await Promise.all([
@@ -111,18 +116,19 @@ export function MeetingsContent() {
     }
   }, []);
   async function create(meeting: MeetingInput, recording: File | null) {
-    const data = await createMeeting(meeting);
-    // The recording uploads in the app-wide provider, so the user can keep
-    // working (or leave this page) while it finishes; its toast reports the result.
-    if (recording) startUpload(data.meeting, recording);
-    setUploadStarted(recording !== null);
+    const savedMeeting = await createMeetingWithRecording(
+      meeting,
+      recording,
+      createMeeting,
+      startUpload,
+    );
     setMeetings((previous) =>
-      [...previous, data.meeting].sort(
+      [...previous, savedMeeting].sort(
         (a, b) =>
           new Date(b.startsAt).getTime() - new Date(a.startsAt).getTime(),
       ),
     );
-    setCreated(data.meeting);
+    setCreated(savedMeeting);
     setCreating(false);
   }
   return (
@@ -130,26 +136,30 @@ export function MeetingsContent() {
       <main id="main-content" className="page-width meetings-page">
         <div className="meetings-page-heading">
           <h1>Meetings</h1>
-          <button
+          <MeetingDialogTrigger
+            ref={newMeetingButton}
             className="button button-primary"
-            type="button"
+
             onClick={() => setCreating(true)}
           >
             <span aria-hidden="true">+</span> New meeting
-          </button>
+          </MeetingDialogTrigger>
         </div>
         <MeetingSearch />
         {created && (
           <SuccessNotice
             className="meeting-confirmation"
             title="Meeting created"
-            description={
-              uploadStarted
-                ? `${created.title} · Its recording is uploading; you can keep using the app.`
-                : created.title
-            }
-            action={{ href: meetingUrl(created.id), label: "View meeting" }}
-            onDismiss={() => setCreated(null)}
+            description={created.title}
+            action={{
+              href: meetingUrl(created.id),
+              label: "View meeting",
+            }}
+            actionRef={viewCreatedMeeting}
+            onDismiss={() => {
+              setCreated(null);
+              newMeetingButton.current?.focus();
+            }}
           />
         )}
         <section
@@ -207,7 +217,6 @@ export function MeetingsContent() {
               onCancel={() => setCreating(false)}
               onPendingChange={setPending}
               submitLabel="Create meeting"
-              allowRecording
             />
           </MeetingDialog>
         )}
