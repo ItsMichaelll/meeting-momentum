@@ -3,11 +3,11 @@
 BEGIN;
 INSERT INTO users (id, cognito_sub, display_name, email, user_type)
 VALUES
-    ('11111111-1111-4111-8111-111111111111', 'sample-owner', 'Prof. Zaharkin', 'prof@example.com', 'meeting_owner'),
-    ('22222222-2222-4222-8222-222222222222', 'sample-member-1', 'Michael Camerato', 'michael@example.com', 'team_member'),
-    ('55555555-5555-4555-8555-555555555555', 'sample-member-2', 'Gary Shadders', 'gary@example.com', 'team_member'),
-    ('66666666-6666-4666-8666-666666666666', 'sample-member-3', 'Aaron Cheng', 'aaron@example.com', 'team_member'),
-    ('77777777-7777-4777-8777-777777777777', 'sample-member-4', 'Dudi Kiir', 'dudi@example.com', 'team_member');
+    ('11111111-1111-4111-8111-111111111111', 'sample-owner', 'Prof. Zaharkin (sample)', 'prof@example.com', 'meeting_owner'),
+    ('22222222-2222-4222-8222-222222222222', 'sample-member-1', 'Michael Camerato (sample)', 'michael@example.com', 'team_member'),
+    ('55555555-5555-4555-8555-555555555555', 'sample-member-2', 'Gary Shadders (sample)', 'gary@example.com', 'team_member'),
+    ('66666666-6666-4666-8666-666666666666', 'sample-member-3', 'Aaron Cheng (sample)', 'aaron@example.com', 'team_member'),
+    ('77777777-7777-4777-8777-777777777777', 'sample-member-4', 'Dudi Kiir (sample)', 'dudi@example.com', 'team_member');
 INSERT INTO meetings (id, owner_id, title, agenda, notes, starts_at, ends_at, status)
 VALUES
     ('33333333-3333-4333-8333-333333333333', '11111111-1111-4111-8111-111111111111', 'Meeting title #1', 'Meeting agenda #1', '', now() + interval '1 day', now() + interval '1 day 1 hour', 'scheduled'),
