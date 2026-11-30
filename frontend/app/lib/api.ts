@@ -160,6 +160,7 @@ export type VideoCall = {
   id: string;
   active: boolean;
   recordingStatus: VideoRecordingStatus;
+  recordingSetupPending?: boolean;
 };
 export type VideoCallSession = {
   callId: string;

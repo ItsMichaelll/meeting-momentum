@@ -97,6 +97,8 @@ data "aws_iam_policy_document" "video" {
       "chime:GetMeeting",
       "chime:DeleteMeeting",
       "chime:CreateAttendee",
+      "chime:ListAttendees",
+      "chime:DeleteAttendee",
       "chime:CreateMediaCapturePipeline",
       "chime:CreateMediaConcatenationPipeline",
       "chime:DeleteMediaCapturePipeline",
