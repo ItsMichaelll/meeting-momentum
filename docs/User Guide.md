@@ -1,126 +1,183 @@
-# Meeting Momentum User Guide
+# Meeting Momentum User's Guide
 
-Meeting Momentum is an application that helps teams prepare for meetings, record decisions, and track follow-up work.
+## Project Overview
 
-## 1. Project overview
+Meeting Momentum is a web application built to help teams manage their meetings and the decisions and actions that arise from those meetings. Teams can keep track of both upcoming and completed meetings, store notes for each meeting, use AI tools to generate meeting summaries and suggested action items with assignees and due dates, and more.
 
-Meeting Momentum implements **Template 5: Meeting Momentum**. A team can schedule meetings, manage participants, save notes and decisions, assign work, and find past meetings through the calendar or search. Assignees can update their progress and receive deadline reminders by email.
+The core AI functionality of Meeting Momentum is our **Upload meeting recording** -> **Amazon Transcribe** -> **Amazon Bedrock → AI-generated Summary and Suggested Action Items** workflow. This uses **Amazon Transcribe** as the primary AI capability and **Amazon Bedrock** as the extension. Teams can upload recordings of completed meetings, have Amazon Transcribe generate an editable transcript from these recordings, before finally passing the approved transcript into Amazon Bedrock. The result is an AI-generated draft of a meeting summary, with suggested action items based on what was discussed in the meeting. After human review, these summaries and suggested action items can be shared and assigned with the rest of the team.
 
-Our chosen primary AI capability is **Amazon Transcribe**, which turns an uploaded MP4 into an editable transcript. Our selected extension is **Amazon Bedrock**, which drafts summaries and suggests action items from an approved transcript. The meeting owner reviews the summary and confirms each suggested action item's description, assignee, and due date before adding it.
+**First time?** Start with [Create an account](#create-an-account).
+**Deploying the project?** Start with [Running the GitHub Actions setup workflow](#running-the-github-actions-setup-workflow).
+**Finishing up?** Follow [Remove the environment](#remove-the-environment).
 
-## 2. Architecture
+## Running the GitHub Actions setup workflow
 
-![Meeting Momentum architecture showing the browser, Cognito, API Gateway, Lambda, PostgreSQL, S3, Transcribe, Bedrock, EventBridge Scheduler, and SNS](images/system_arch.drawio.png)
+### Deploying
 
-- **Amazon S3** hosts the static Next.js frontend, which **Amazon CloudFront** serves over HTTPS. Separate private buckets store uploaded recordings and transcription output.
-- **Amazon Cognito User Pools** handles registration and authentication. The browser sends the signed-in user's token to **Amazon API Gateway**, which authorizes application requests and invokes **AWS Lambda**. The Lambda validates inputs and applies meeting permissions.
-- **Amazon RDS for PostgreSQL** stores profiles, meetings, memberships, decisions, action items, and AI results. PostgreSQL fits the app because foreign keys and transactions keep related records consistent when a meeting, its participants, and its action items change. **AWS Secrets Manager** stores the database credentials.
-- **Amazon Transcribe** reads the uploaded MP4 from private S3 storage. A Lambda processes the completed transcript so the owner can review it. After the owner approves it and requests a summary, **Amazon Bedrock** receives the approved text and returns a draft summary and action item suggestions.
-- **Amazon EventBridge Scheduler** schedules deadline reminders. At the scheduled time, a reminder Lambda checks the item and the recipient's preferences, then publishes to **Amazon SNS** for delivery to the assignee's confirmed address. [Reminder implementation](../backend/README.md#deadline-reminders)
+To deploy, you need permission to run GitHub Actions in the team repository and access to an AWS account and remote Terraform state. In **Settings → Environments**, check the GitHub environment you intend to select:
 
-### Video meeting architecture
+| GitHub environment setting                              | Where the value comes from                                                                                                       |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Variable `AWS_REGION`                                   | The dedicated deployment region. We use `us-east-1`.                                                                             |
+| Variable `TF_STATE_BUCKET`                              | The name of the existing S3 bucket provided for Terraform state.                                                                 |
+| Secret `TF_STATE_KEY`                                   | The full state-object key assigned to this deployment, including its prefix. Setup, updates, and Teardown must use the same key. |
+| Secrets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` | The approved AWS credentials for this environment.                                                                               |
 
-Meeting Momentum uses Amazon Chime SDK for browser audio and video calls. The backend checks meeting membership before issuing a Chime join token. Chime capture pipelines write recording chunks to S3, and a concatenation pipeline assembles the final MP4. When that file arrives, the recording event handler registers it with the meeting and starts Transcribe.
+The GitHub runner installs Terraform, Node, pnpm, and Python. You can complete the walkthrough in a browser without installing them locally. AWS must permit the workflow to provision the project services and use Transcribe and the configured Bedrock model. [Workflow configuration](../.github/workflows/main.yml)
 
-![Amazon Chime SDK reference diagram showing recording, analytics, and AWS service integrations](images/Amazon_Chime_SDK.png)
+### Run Setup and open the site
 
-*The Chime SDK reference illustrates broader AWS capabilities, including telephony and call analytics.*
+1. In GitHub, open **Actions → meeting momentum → Run workflow**. Select **main**, choose **Terraform_apply**, and select your GitHub environment.
+2. For the first deployment or the first run after a successful Teardown, leave **Verify existing tables instead of creating schema and sample data** **unchecked**. This creates the tables and loads the seed data. Check this box only when updating an existing deployment whose tables and sample data are already in place. This verifies row counts and does not run a schema migration.
+3. Start the workflow. Allow about **10–15 minutes** for a fresh setup. AWS provisioning times vary.
+4. Open the completed run. Check for a green result and successful **Terraform Apply** step. Note that the **Verified database sample data** summary reports counts read back from PostgreSQL. A fresh seed creates **5 profiles, 3 meetings, 15 participant rows, 3 decisions, and 5 action items**.
+5. Open **Website** in the run summary.
 
-## 3. Prerequisites
+Note: The seed data's sample profiles use fictional sign-in identifiers, and exist only to demonstrate database relationships with no usable Cognito passwords. A newly registered account starts with its own empty meeting list. Create a meeting and invite another real registered user to see the same data from both sides.
 
-- Use your AWS access, team GitHub repository, and configured GitHub environment. The operator also needs permission to run GitHub Actions in that environment.
-- The deployment expects `AWS_REGION` and `TF_STATE_BUCKET` as environment variables, `TF_STATE_KEY` as a GitHub secret, and the course-provided AWS authentication configuration. Keep credentials in the approved configuration. [Deployment workflow](../.github/workflows/main.yml)
-- For the walkthrough, use an email inbox for account confirmation and reminders, two test accounts with different email addresses, and a short English-language MP4 with clearly spoken audio. A local frontend setup is optional. [Local development instructions](../frontend/README.md)
+## Create an account
 
-## 4. Set up the application
+1. Open **Sign in → Create an account**. Enter a name, an email address you can verify, and a password of at least six characters with an uppercase letter, lowercase letter, number, and symbol. Select **Create account**.
+2. In your email client, find the **Confirmation code** sent to you and enter it on the website, selecting **Confirm email**. Use **Resend code** if needed. Then, select **Continue to sign in**, and sign in with your email and password.
+3. Open **Profile** to verify your name and email.
+4. Use **Sign out** in the navigation when finished. Wait for any recording upload to finish before signing out or closing the tab.
 
-1. In the repository on GitHub, open **Actions → meeting momentum → Run workflow**.
-2. Select the branch you intend to deploy and the configured GitHub environment. Choose `Terraform_apply` for **action**.
-3. For a fresh environment, leave **Verify existing tables** unchecked so Setup creates the database schema and loads sample data. For an existing environment whose schema is current, select **Verify existing tables** to check the sample data and skip database creation
-4. Run the workflow. Confirm that **Terraform Apply**, **Initialize or verify database sample data**, and **Deploy frontend** all succeed. Open the **Website** link in the run summary.
-5. Verify that the site loads and that you can register and sign in. Record the elapsed time from a full fresh Setup run. The course target is 30 minutes or less.
+Under **Profile → Appearance**, choose **System**, **Light**, or **Dark**. The choice applies to the current browser.
 
-A fresh setup loads sample meetings, profiles, decisions, and action items. The seeded profiles use placeholder Cognito identifiers. Register your own test accounts and create a meeting with those accounts for the walkthrough. [Sample data](../backend/db/seed.sql)
+![Sign-in screen with email and password fields and the link to create an account.](images/user-guide/sign-in.png)
 
-> When upgrading a database that predates video meetings, ensure it has the `video_calls` table before using **Verify existing tables**. That option checks sample-data counts.
+## Schedule a meeting
 
-## 5. Use the application
+Open **Meetings → New meeting**. Enter a **Meeting title** and a start date and time under **Starts**. Optionally, you can also set an end date and time under **Ends**, add a **Description**, and/or outline the planned meeting topics under **Agenda**.
 
-### Register, sign in, and sign out
+Under **Participants → Find a person**, search by name and select the people who should have access. You are already included as the owner. Choose **Create meeting** to save. The meeting will appear in **Your meetings** for you and the people you selected.
 
-1. Select **Create account** and enter your name, email address, and a password that meets the displayed rules.
-2. Enter the confirmation code sent to your email address. Use **Resend code** if you need another one.
-3. Select **Sign in** and use the confirmed account. Open **Profile** to check your signed-in name and email.
-4. Use **Sign out** in the navigation to end the session.
+![Blank New meeting form showing the title, status, start and end times, agenda, and participant search.](images/user-guide/create-meeting.png)
 
-### Schedule a meeting and find it again
+### Find or change a meeting
 
-1. On **Meetings**, select **New meeting**. Enter **Project planning**, an agenda of **Agree on the scope and next steps**, and a start time with an end time later than the start.
-2. Leave the meeting **Scheduled**, add the second test account as a participant, and save. Select **View meeting** after the confirmation appears.
-3. Return to **Meetings**. Find the meeting in the list or calendar, or enter **Project planning** in **Search meetings**. Search also covers decision text and action items you can access.
-4. As the owner, use **Edit meeting** to change details, participants, or status. Mark a finished meeting **Completed** or a called-off meeting **Cancelled**. Use **More meeting actions → Delete meeting** when you want to remove a test meeting and its saved records.
+- **Find by date.** Open **Meetings** and choose **List**, **Week**, or **Month**. In the calendar, select an event and choose **Open meeting**.
+- **Find by keyword.** In **Search meetings**, enter part of a meeting title, decision, or action item and press Enter. Results link to meetings you have access to.
+- **Edit a meeting you own.** Open **Edit meeting** to change the title or status. Use the pencil button beside **Meeting details** to change the schedule.
+- **Delete a meeting you own.** Open the three-dot **More meeting actions** menu beside **Edit meeting** and choose **Delete meeting**. **Delete permanently** removes the meeting and its notes, decisions, action items, and recordings. Note that this action cannot be undone.
 
-The owner and added participant should both be able to open the meeting. The owner manages its details and membership.
+![Calendar toolbar with List, Week, and Month views, previous and next arrows, the displayed week, and Today.](images/user-guide/meetings-calendar.png)
 
-### Save notes, decisions, and action items
+## Keep meeting notes and decisions
 
-1. From the meeting details page, edit **Notes** and save a note such as **Draft scope reviewed**.
-2. In **Decisions**, select **Add decision** and enter **Share the first draft before the next meeting**. Reload the meeting and check that the note and decision are still there.
-3. In **Action items**, select **Add action item**. Enter **Share the first draft**, assign it to the second test account, and choose a future due date.
-4. As the assignee, open **Action items**, select **Edit item**, add a progress note, and save. Select **Mark complete** when finished. The item should show its new status when reopened.
+Open the meeting from **Meetings**. The meeting owner can update these sections and the meeting participants can read what the owner saves.
 
-The meeting owner manages assignment and due dates. The assignee reports progress and completion.
+- **Notes** are for discussion points and other context the team may need later. Choose **Edit notes**, enter your changes, and select **Save notes**.
+- **Decisions** are for outcomes the team agreed on. Choose **Add decision**, enter the outcome in **Decision**, then select **Add decision** to save it. To modify an existing entry, choose **Edit decision → Save decision**. Each decision is searchable from **Meetings**.
 
-### Upload an MP4 and approve its transcript
+## Assign and track action items
 
-1. Open a **Completed** meeting you own and select **Upload recording**. Choose an MP4 file up to 2 GB. For a quick example, use a short clip with someone saying, “Please share the first draft by Friday.”
-2. Keep the browser tab open until the upload completes. The file should appear under **Recordings**. Transcription starts automatically, and the interface shows its status.
-3. Open the transcript and check the wording against the recording. Correct spelling or names, save the changes, then select **Approve transcript**. The owner can use **Check status** if processing appears stuck or **Retry transcription** if the job reports a failure. [Recording and transcript details](../frontend/README.md#recordings)
+**To assign work as the meeting owner**, open the meeting’s **Action items** section and choose **Add action item**. Fill in three fields:
 
-### Generate and review a summary
+| Field                      | What to enter                                                                                                |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| **What needs to be done?** | Describe the deliverable. For example, “Send [document] to [recipient].”                                     |
+| **Assigned to**            | Select the person responsible from the meeting’s members. Assignees must be added to **Participants** first. |
+| **Due**                    | Choose the date and time the work is due.                                                                    |
 
-1. With an approved transcript, select **Generate summary** in the meeting's summary section. Wait for the draft summary and suggested action items.
-2. Check the draft against the transcript, fix any inaccurate details, and share the reviewed summary with participants.
-3. Review a suggested action item. Confirm its description, assignee, and due date, then select **Add action item**. Dismiss suggestions that should not become tasks.
-4. Open **Action items** to verify that an accepted suggestion appears as a regular item with the confirmed details. [Summary and action item behavior](../backend/README.md#api-contract)
+Select **Add action item**. The item appears in the meeting and under **Action items → Assigned to me** for its assignee.
 
-### Enable deadline reminders
+**To update your own work**, open **Action items → Assigned to me**. Choose **Edit item** to change your action item's **Status**, or add **Progress notes** and select **Save changes** to share and keep track of your progress on a given action item. Use **Mark complete** when the work is finished or **Reopen** if it resumes. **Due soon** highlights upcoming deadlines. **Created by me** shows the work you have assigned.
 
-1. In **Profile**, enter a notification email, turn on reminders, and save.
-2. Open the AWS Notifications email and confirm the subscription. Return to **Profile** and use **Check confirmation** if it still shows pending.
-3. For a short test with the default reminder settings, assign yourself an open action item due in about 10 minutes. Because the default 24-hour reminder window has already passed, the app normally schedules a reminder about one minute after saving.
-4. Check the action item's reminder status and your inbox. **Sent to the email service** means SNS accepted the message. [Reminder timing and status](../backend/README.md#deadline-reminders)
+The meeting owner can also use **Edit item** to change the assignment or deadline, **Cancel item** when work is no longer needed, or **Restore** a cancelled item.
 
-### Run a video call
+![Action item fields and controls.](images/user-guide/action-item.png)
 
-1. Open the HTTPS website and create a scheduled meeting with the second test account as a participant.
-2. As owner, select **Start video call**. As the participant, select **Join video call**. Allow microphone and camera access when prompted.
-3. As owner, select **Start recording**, speak a few sentences, and select **Stop recording** or **End for everyone**. During capture, participants should see the recording notice. The finished MP4 should appear in **Recordings** and start transcription.
-4. If MP4 setup fails while capture is running, the owner can select **Retry recording setup** before stopping or ending the call.
+## Start or join a video call
 
-## 6. Tear down the application
+Open the meeting and find **Video call**. The meeting owner selects **Start video call**. Once the call is live, invited participants can open the same meeting and select **Join video call**.
 
-1. Verify the GitHub environment and deployment branch match the environment you intend to remove. Teardown removes the deployed application and its environment data, including the database and stored recordings.
-2. Open **Actions → meeting momentum → Run workflow** and choose `Terraform_destroy` for the same environment.
-3. Wait for **Terraform Destroy** to succeed. RDS deletion and Lambda network-interface cleanup can take several minutes. The workflow summary includes infrastructure timing information.
-4. Verify the website is gone and check the deployment region for the environment's project resources, including the RDS instance, S3 buckets, and any CloudFront distribution used by that release. To verify repeatability, run fresh Setup again and confirm that the site and seeded data return. [Deployment and teardown workflow](../.github/workflows/main.yml)
+To record the call, the owner selects **Start recording**. Select **Stop recording** to stop the recording while continuing the call, or **End for everyone** to end the call and stop any active recording. Ending the call marks a scheduled meeting as **Completed**.
 
-## 7. Testing and troubleshooting
+Once processing finishes, the recording appears under **Recordings** and transcription starts automatically.
 
-| Symptom | What to check |
-| --- | --- |
-| Setup fails or the site fails to load | Open the failed Actions run and inspect its first failing step. Check that Terraform Apply, database initialization or verification, and frontend deployment all succeeded before using the **Website** link. |
-| A meeting form rejects its schedule | Set the end time after the start time. To verify validation, try an end time before the start and check for **Choose an end time after the start time.** |
-| The second account cannot open a meeting | Ask the owner to check that the account is listed as a participant. Check which account is signed in under **Profile**. |
-| Recording upload or transcription stalls | Check that the meeting is completed, the file is an MP4 up to 2 GB, and the upload tab stayed open. Use **Check status** for a stalled transcript or **Retry transcription** after a reported failure. |
-| Summary or action item suggestions are inaccurate | Compare them against the approved transcript. Correct the summary and confirm each action item's details before sharing or adding it. Notes and action items can also be entered manually. |
-| A reminder remains unconfirmed | Open the latest AWS Notifications confirmation email. Use **Resend confirmation email** if needed, then select **Check confirmation**. |
-| A video call joins without a microphone | Verify the site uses HTTPS and allow microphone access in the browser and operating system. Leave and rejoin after updating permissions. |
+## Upload an existing recording
 
-For a release smoke test, use two accounts to confirm meeting visibility and permissions, upload a short MP4, approve the transcript, share a summary, add a suggested action item, and complete it as the assignee. Capture screenshots of registration or sign-in, meeting creation and details, action item progress, transcript and summary review, and reminder confirmation. Use test accounts and hide private details in screenshots.
+If you already have a recording, you can upload it to a meeting you own. The meeting must be marked **Completed** before **Upload recording** appears.
 
-## 8. AI development tool disclosure
+1. Open the meeting. If it is still **Scheduled**, select **Edit meeting**, change **Status** to **Completed**, and select **Save changes**.
+2. Under **Recordings**, select **Upload recording** and choose an MP4 file up to 2 GB. The upload starts as soon as you select the file. You can browse other pages in the app, but keep the tab open and avoid refreshing until the upload finishes.
 
-ChatGPT/Codex assisted with code review, debugging, and documentation. Its work included reviewing video call access, debugging Terraform issues, and drafting the outline of this guide
+You can also attach an MP4 while creating a meeting that has already happened. In **New meeting**, set **Status** to **Completed** to show the recording field. The upload starts after you select **Create meeting**.
 
-Add any other tools used by the team and the review or testing evidence for their contributions before submission.
+## Review and approve a transcript
+
+Transcription starts automatically for both uploaded files and recorded calls. When the transcript is ready, it appears beneath the filename with the status **Needs review**.
+
+As the meeting owner, compare the transcript with the recording, paying particular attention to names, decisions, and deadlines. Select **Approve transcript** if the text is accurate. To correct it first, choose **Edit transcript**, make your changes, and select **Save and approve**. Use **Save changes** if you want to finish reviewing later.
+
+Participants can read the transcript. Once approved, it can be used to generate a meeting summary.
+
+![Transcript review status and the controls to edit or approve the text.](images/user-guide/review-transcript.png)
+
+## Share a meeting summary
+
+1. As the meeting owner, open **Meeting summary**. If the meeting has multiple recordings, use **Source recording** to select the one with the approved transcript you want to summarize.
+2. Choose **Generate summary**. The resulting summary starts as a **Private draft**. You must first check the draft against the transcript. If corrections are needed, select **Edit summary**, make your changes, and choose **Save changes**.
+3. Choose **Share with participants** when you have checked the draft and verified that the summary is ready. Meeting participants can now read it. If you later edit the shared summary, saving your changes updates what they see.
+
+![Private draft status, Edit summary, and Share with participants controls.](images/user-guide/review-summary.png)
+
+### Turn a suggestion into an assigned action item
+
+Sharing a summary and assigning work are two separate actions. Under **Suggested action items**, the owner can use **Edit action item** to refine a pending suggestion. After sharing the summary, choose **Add action item**, confirm the description, select a meeting member, and set a due date and time. Once added, the item appears in the meeting and on the assignee’s **Assigned to me** list.
+
+Choose **Dismiss** for a suggestion you do not want to assign. **Restore** returns it to the list for consideration. If there are no suitable suggestions, you can [add an action item yourself](#assign-and-track-action-items).
+
+## Receive deadline reminders
+
+1. Open **Profile → Notification preferences**. Enter the address where you want reminders in **Notification email**, select **Receive deadline reminders**, and choose **Save preferences**.
+2. Open the subscription email from AWS Notifications and follow **Confirm subscription**. On the AWS confirmation page, choose **Confirm Subscription**. Return to **Profile** and select **Check confirmation**. Once the address shows **Confirmed**, it can receive reminders. This step is separate from verifying your sign-in email.
+3. To check a reminder for work assigned to you, open the item and look under **Email reminder**. **Sent to the email service** means the message was accepted for delivery. The due time in the email is in UTC. The app shows the same deadline in your local time.
+
+![Notification preferences and the controls for deadline reminder emails.](images/user-guide/reminder-preferences.png)
+
+By default, reminders are scheduled 24 hours before an open or in-progress item is due. If the item is saved inside that window with more than a minute left, the reminder is scheduled for about a minute after saving. Completing or cancelling the item cancels a pending reminder. To stop your reminders, clear **Receive deadline reminders** and save your preferences.
+
+## Architecture Diagram
+
+[Architecture diagram goes here]
+
+## How the deployment works
+
+| Feature                   | How it works                                                                                                                                                                                                                                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Website and sign-in       | Amazon CloudFront serves the website over HTTPS using files stored in Amazon S3. Amazon Cognito handles registration and sign-in. The browser sends the user’s token to Amazon API Gateway when it requests meeting data.                                                                                          |
+| Meetings and action items | API Gateway checks the token. An AWS Lambda function checks meeting membership and permissions, retrieves database credentials from AWS Secrets Manager, and reads or writes records in Amazon RDS for PostgreSQL in private VPC subnets.                                                                          |
+| Video calls               | When the owner starts a call, the API Lambda creates a meeting through the Amazon Chime SDK. After the API checks membership, it gives each attendee the credentials their browser needs to join the call with audio and video.                                                                                    |
+| Recordings                | When the owner records a call, Chime SDK media pipelines capture it and assemble the MP4 in a private S3 bucket. S3 then triggers a Lambda function that links the file to the meeting and starts transcription. For an existing MP4, the API authorizes the upload and the browser sends the file directly to S3. |
+| Transcripts               | Amazon Transcribe processes the audio from either type of recording and writes the transcript to S3. Amazon EventBridge notifies a Lambda function when the job finishes so it can save the transcript in PostgreSQL for the owner to review.                                                                      |
+| Summaries                 | A worker Lambda sends the approved transcript to the Amazon Nova Micro model through Amazon Bedrock and saves the draft summary and suggestions in PostgreSQL.                                                                                                                                                     |
+| Reminders                 | Amazon EventBridge Scheduler invokes a Lambda function before the deadline. It checks the assignment and reminder preferences, then publishes to Amazon SNS for email delivery. Operators can investigate Lambda errors in Amazon CloudWatch Logs.                                                                 |
+
+**Why PostgreSQL?** A meeting links a single owner to many participants, decisions, and tasks. Foreign keys keep those links valid. Transactions let the application save related changes together, such as adding an accepted suggestion to the meeting and assigning it to a member.
+
+## Testing and troubleshooting
+
+To check the recording workflow, open a **Completed** meeting you own and upload a short MP4 with a clear spoken decision. Under **Recordings**, the transcript should appear with the status **Needs review**. Correct any errors, approve the transcript, and select **Generate summary**. The private draft should reflect the decision and the day, even if it uses different wording.
+
+| What you see                                                      | What to do                                                                                                                                                                                               |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Upload recording** is missing                                   | Check that you own the meeting and its status is **Completed**.                                                                                                                                          |
+| The transcript has not appeared                                   | If transcription is still running, select **Check status**. If it failed, select **Retry transcription**.                                                                                                |
+| The summary will not generate                                     | Check that the selected recording has an approved transcript. If generation failed, select **Retry summary**.                                                                                            |
+| A shared summary mentions a task, but the assignee cannot find it | Under **Suggested action items**, the owner must select **Add action item**, confirm the assignee and due date, and save. The task then appears under **Action items → Assigned to me** for that person. |
+
+## Remove the environment
+
+**Teardown permanently deletes the deployment’s user accounts, database, recordings, and transcripts.** The database is deleted without a final snapshot. Confirm the AWS account, GitHub environment, and Terraform state key before starting.
+
+1. In GitHub, open **Actions → meeting momentum → Run workflow**. Choose the same branch and environment used to deploy, then select **Terraform_destroy**. Note that the database verification checkbox applies only to Setup.
+2. Wait for **Terraform Destroy** to finish. Terraform empties the application buckets during deletion. RDS and network cleanup can take several minutes. Times vary.
+3. Check for a green workflow result and **Destroy complete!** in the log. In the same AWS account and region, verify that the project’s RDS instance (`app-db`), application buckets, VPC endpoints, API, Lambda functions, scheduler group, and SNS topic have been removed.
+
+To deploy again, follow [Run Setup and open the site](#run-setup-and-open-the-site) with the database verification checkbox **unchecked**. Use the **Website** link from the new run. Users must register again in the new environment.
+
+## AI usage disclosure
+
+Codex was primarily used for enforcing UI/UX consistency based upon a UI design that we personally made ourselves. Alongside this, it was also used for review, debugging, and documentation assistance. Everything generated via AI tools was carefully read and approved during quality passes and PR reviews.
