@@ -1,4 +1,11 @@
-# Lambda package
+# Meeting Momentum backend
+
+The Python API serves meeting records from PostgreSQL. Separate Lambda handlers
+initialize the database, process recordings, generate summaries, and send deadline
+reminders. For deployment and a walkthrough of these features, see the
+[User Guide](../docs/User%20Guide.md).
+
+## Build the Lambda package
 
 From the repository root, build the dependencies before running Terraform:
 
@@ -6,25 +13,26 @@ From the repository root, build the dependencies before running Terraform:
 python3 backend/build_lambda.py
 ```
 
-This creates `backend/.lambda-package` with `Handler.py` and the PostgreSQL
-driver. Terraform zips that directory with the handler at the ZIP root. The
-package targets Python 3.12 on Linux x86_64, including when built on a Mac.
-`boto3` is supplied by the Lambda Python runtime.
+Terraform zips `backend/.lambda-package` with the Python modules, schema and seed
+SQL at the ZIP root. The build installs the PostgreSQL driver for Python 3.12 on
+Linux x86_64, including when run on a Mac. Lambda supplies `boto3`. The Setup
+workflow builds this package and checks the driver import on its Linux runner.
+Rebuild after changing the handler code, packaged SQL, or dependencies.
 
-The Setup workflow builds the package automatically before Terraform runs and
-checks that the driver imports on its Linux runner. Generated files are ignored
-by Git. Rebuild whenever the handler or requirements change.
-
-The handler provides authenticated profile, meeting, participant and action-item
-operations. Setup uses a separate initializer to create the schema and load sample
-records.
+| Lambda                          | Entry point                       | Responsibility                                                                        |
+| ------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------- |
+| `momentum_lambda_function`      | `Handler.lambda_handler`          | Handles authenticated API requests and dispatches background work.                    |
+| `momentum_initialize_schema`    | `InitSchema.lambda_handler`       | Initializes a fresh database or verifies existing sample counts with `VerifySeed.py`. |
+| `momentum_video_events`         | `VideoEvents.lambda_handler`      | Processes Chime state changes and finished MP4 notifications from S3.                 |
+| `momentum_transcription_events` | `TranscribeEvents.lambda_handler` | Processes Transcribe completion and failure events.                                   |
+| `momentum_bedrock_summaries`    | `BedrockJobs.lambda_handler`      | Generates summary and action-item drafts from approved text.                          |
+| `momentum_reminders`            | `Reminders.lambda_handler`        | Checks scheduled reminders and publishes eligible messages to SNS.                    |
 
 ## Initialize appdb
 
 The Terraform database module owns `app-db`, its private subnet group, and its
-security group. Both Lambdas receive connection settings from that module.
-RDS manages the password in Secrets Manager, so Setup no longer needs the
-`TF_VAR_DB_USERNAME` and `TF_VAR_DB_PASSWORD` GitHub secrets.
+security group. The Lambda handlers receive connection settings from that
+module and retrieve the RDS-managed password from Secrets Manager.
 
 `infra/moved.tf` preserves the database previously owned by the Lambda module.
 The old duplicate `meeting-momentum-dev-db` is no longer configured; review the
@@ -33,11 +41,14 @@ Terraform plan before applying, because it will be deleted if present in state.
 Setup invokes `momentum_initialize_schema` after apply. Fresh Setup executes the
 packaged schema and seed, queries the resulting database counts, and fails if
 required sample-data minimums are missing. The workflow log and job summary show
-those counts, not hardcoded expected totals.
+those counts.
 
-For an existing database, select the verification-only checkbox. This invokes
-with `{"verify_only": true}` and reads counts without replaying table creation or
-seed inserts. It does not migrate an old schema or add missing sample records.
+For an existing database with the release schema, select **Verify existing
+tables**. This sends `{"verify_only": true}` and reads sample counts. A database
+created before video calls needs the `video_calls` table, indexes and update
+trigger from the release schema. The count check does not install or validate
+these objects. Apply the schema changes for that release before using verification
+mode. The full initialization scripts expect an empty database. [Schema](db/schema.sql)
 
 `backend/VerifySeed.py` contains the shared SQL and minimum-count checks used by
 Lambda and database CI. Run the credential-free Setup/reporting unit tests with:
@@ -45,6 +56,8 @@ Lambda and database CI. Run the credential-free Setup/reporting unit tests with:
 ```sh
 python3 -m unittest discover -s backend/tests -v
 ```
+
+The database-backed API cases run when `MM_RUN_DATABASE_TESTS=true`.
 
 ## Profiles and access rules
 
@@ -58,11 +71,14 @@ That label never authorizes access to other meetings. Ownership comes from the
 specific meeting's `owner_id`, and the owner remains a participant.
 
 - Owners and participants can read a meeting's details, notes, decisions and items.
+- Members may join an active call and read transcripts and shared summaries.
+  Only the owner starts or ends a call for everyone, controls recordings,
+  approves transcripts, shares summaries, and reviews suggested action items.
 - Only that meeting's owner can edit its fields or add/remove participants.
 - Only an item's assignee can update its progress or complete/reopen it. The
   meeting owner can read these updates but cannot submit them for the assignee.
 - Meeting lists include only owned/joined meetings. The action-item API includes
-  only assigned items and items belonging to the caller's own meetings.
+  items assigned to or created by the caller, plus items in meetings they own.
 - Unknown and inaccessible records both return `404`. A participant attempting an
   owner-only operation receives `403`. Invalid input returns `400`.
 
@@ -70,12 +86,14 @@ The frontend's `/profile/` page displays identity and user type, saves
 notification preferences, and shows whether the notification email still needs
 to be confirmed (see [Deadline reminders](#deadline-reminders)).
 
-### API contract
+## API contract
 
 Paths below are relative to the API Gateway stage (`/prod` by default). All
-application methods require an ID token in `X-Auth-Token`; CORS `OPTIONS` is public.
-The existing `api_invoke_url` still ends with `/meetings`, and the frontend derives
-sibling routes from it. No new environment values are required.
+application methods require the Cognito ID token in `X-Auth-Token`. CORS `OPTIONS`
+is public. The frontend derives sibling routes from `api_invoke_url`, which ends
+in `/meetings`. [Gateway routes](../infra/modules/api-gateway/main.tf)
+
+### Profiles, directory and search
 
 - `GET /profile` → `{ profile: { id, displayName, email, userType,
 notificationEmail, notificationsEnabled, notificationStatus,
@@ -87,33 +105,90 @@ reminderLeadMinutes } }`. `notificationStatus` is `off`, `pending` (the
   Turning reminders on, or changing the address, subscribes it to SNS (AWS
   emails a confirmation link); saving again while unconfirmed resends it.
   Turning reminders off unsubscribes and cancels scheduled reminders. Returns
-  `503` if SNS can't be reached, and nothing is saved.
+  `503` when the SNS subscription change fails.
 - `GET /users` → `{ users: [{ id, displayName }], currentUserId }` for participant selection.
   It does not expose other users' emails, preferences or Cognito subjects.
+- `GET /search?q=<term>` performs a literal, case-insensitive substring search
+  over accessible meeting titles, decision descriptions and action-item
+  descriptions. The trimmed term must be 1–100 characters. The response is
+  `{ results, truncated }` with up to 50 matches, newest meeting first. Each
+  result has `meetingId`, `title`, `startsAt`, `matchType` (`meeting`, `decision`
+  or `action_item`), `text` (up to 300 characters) and `itemId` (null for a title
+  match). Search excludes meetings being deleted.
+
+### Meetings, participants and decisions
+
 - `GET /meetings` → `{ meetings: [{ id, title, startsAt, endsAt, ownerId,
-canManage }] }`.
+status, deleting, canManage }] }`.
 - `POST /meetings` accepts `title`, `startsAt`, optional `endsAt`, `description`,
   `agenda`, `status`, and `participantIds`. The owner always comes from the verified
   identity, is included automatically, and cannot be removed. Returns full
   `{ meeting }` details with `201`. Defaults preserve the original minimal request.
-- `GET /meetings/{meetingId}` → `{ meeting }`, including information,
-  `ownerName`, `participants`, `decisions`, `actionItems`, and `canManage`.
-  Action items include `assigneeName`.
-- `DELETE /meetings/{meetingId}` permanently deletes the meeting and its linked
-  database records, and removes its recordings and transcript files from S3.
-  Deletion is resumable: the meeting is first marked as deleting (`deleting:
-true`; edits, participant changes, uploads, transcript actions and action-item
-  updates then return `409`), and each stored file is removed from S3 together
-  with its row. If storage fails partway, the call returns `503` and calling
-  `DELETE` again resumes. Only its owner can delete it; user profiles and other
-  meetings are retained. It returns `409` while a transcription is still running
-  (the API asks Transcribe for the job's status first, so a missed completion
-  event never blocks deletion). Scheduled reminders are cancelled and their
-  schedules deleted first; if one can't be removed, the call returns `503`
-  and can be retried.
+- `GET /meetings/{meetingId}` returns `{ meeting }`, including `ownerName`,
+  `participants`, `decisions`, `actionItems`, `recordings`, `summaries`, `videoCall`
+  and `canManage`. Action items include `assigneeName`.
+- `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
+  `startsAt`, `endsAt`, `participantIds`, and `status` (`scheduled`, `completed`,
+  `cancelled`). A supplied participant list replaces membership atomically with
+  the field edits, deduplicates IDs, and retains the owner. Omitting the list
+  preserves membership. Notes-only updates preserve other fields. Returns full
+  `{ meeting }` details.
+- `POST /meetings/{meetingId}/participants` accepts `{ userId }`. Adding an
+  existing participant succeeds without creating a duplicate.
+- `DELETE /meetings/{meetingId}/participants/{userId}` removes membership.
+  The owner cannot be removed. Removing membership does not remove independently
+  assigned action items or the assignee's right to update those items.
+  Removing a member individually or through a participant-list replacement also
+  revokes that person's attendees in an active Chime call.
+- `POST /meetings/{meetingId}/decisions` and
+  `PATCH /meetings/{meetingId}/decisions/{decisionId}` accept `{ description }`
+  from the owner, up to 2,000 characters. The API supplies author and timestamps.
+  Edits preserve the author and original creation time. Both return `{ meeting }`,
+  with `201` for creation.
+- `DELETE /meetings/{meetingId}` is owner-only. The API checks active
+  transcription attempts and returns `409` while one is running. It then marks
+  the meeting as deleting and blocks edits, removes outstanding reminder
+  schedules, ends active calls, deletes stored recording and transcript objects,
+  and finally removes the meeting's database records. A cleanup failure returns
+  `503` and leaves the deletion resumable. Retry the same request. Success
+  returns `200 { "message": "Meeting deleted." }`.
+
+### Video calls and call recordings
+
+Use the HTTPS CloudFront site for browser microphone and camera access. Each
+application meeting can have one active Chime call at a time. Meeting details
+expose a `videoCall` object with `id`, `active`, `recordingStatus` and
+`recordingSetupPending` when a call exists. Chime attendee join tokens are returned only by the join
+operation.
+
+| Request                                             | Behavior                                                                                                                                                                                                                                                                                                                             |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /meetings/{meetingId}/video-call`             | The owner starts a call or rejoins it. An invited participant can join an active call. Starting a new call on a cancelled meeting or joining before the owner starts returns `409`. Returns `200 { callId, recordingStatus, session: { meeting, attendee } }`. The session objects wrap the Chime `Meeting` and `Attendee` payloads. |
+| `DELETE /meetings/{meetingId}/video-call`           | The owner ends the call for everyone. Ending an active call completes a scheduled meeting. Returns `{ meeting }`.                                                                                                                                                                                                                    |
+| `POST /meetings/{meetingId}/video-call/recording`   | The owner starts capture and sets up MP4 assembly for an active call. If capture started but setup timed out, repeat this request while capture is active. It reuses the capture and call request token. Returns `{ meeting }` on success.                                                                                           |
+| `DELETE /meetings/{meetingId}/video-call/recording` | The owner stops capture and leaves the call active. Returns `{ meeting }`. Stopping without an active recording returns `409`. Each call supports one recording.                                                                                                                                                                     |
+
+Chime writes capture chunks to `video-capture/` in the private media bucket.
+Its concatenation pipeline writes the finished MP4 under
+`video-recordings/{meetingId}/{callId}/`. S3 object-created notifications for
+that prefix and the `.mp4` suffix invoke `momentum_video_events`. The handler
+registers the finished recording and starts transcription once for the call.
+Duplicate notifications leave the stored result in place. A late file for a deleted or
+deleting meeting is removed. Raw capture chunks expire after two days.
+
+EventBridge also invokes the handler on Chime meeting-end and permanent
+pipeline-failure events. Recording states are `none`, `recording`, `processing`,
+`ready` and `failed`. If processing has had no update for two hours, meeting
+details report `failed`. A finished MP4 that arrives later can still mark the
+recording ready. If assembly setup is pending, the owner can use **Retry
+recording setup** before stopping the recording or ending the call.
+
+### Uploaded recordings and transcripts
+
 - `POST /meetings/{meetingId}/recordings` (owner only) accepts `{ fileName,
-contentType: "video/mp4", sizeBytes }` for an `.mp4` up to 2 GB and returns
-  `201 { recordingId, upload: { url, fields } }`. The browser posts the file
+contentType: "video/mp4", sizeBytes }` for a nonempty MP4 up to 2 GB. Only
+  completed meetings accept manual uploads. Other statuses return `409`.
+  A successful request returns `201 { recordingId, upload: { url, fields } }`. The browser posts the file
   directly to the private media bucket with those form fields within 15 minutes;
   S3 rejects any other content type or size.
 - `PATCH /meetings/{meetingId}/recordings/{recordingId}` (owner only) confirms the
@@ -142,34 +217,36 @@ reviewStatus, reviewedByName, reviewedAt }`, or `null` before one starts.
   is kept in `result_text`; edits go to `reviewed_text`. `approved: true` records
   the reviewer and time; saving with `approved: false` clears any earlier
   approval, so only reviewed text is ever marked approved.
-- `POST /meetings/{meetingId}/summaries` (owner only) accepts `{ transcriptId }`
-  for an approved transcript from the same meeting. It queues a Bedrock job
-  using the approved text. The meeting details response includes the job status,
-  summary, and proposed action items as they become available.
-- `PATCH /meetings/{meetingId}/summaries/{summaryId}` (owner only) accepts
-  `{ text, approved }`. The original summary and the owner's revision are stored
-  separately. Participants see the approved summary.
-- `PATCH /meetings/{meetingId}/action-item-drafts/{draftId}` (owner only) accepts
-  `{ reviewStatus: "rejected" }` or `{ reviewStatus: "accepted", description,
-assigneeId, dueAt }`. After summary approval, accepting a draft adds one
-  normal action item with the confirmed details. Retrying cannot add a duplicate.
-- `PATCH /meetings/{meetingId}` accepts `title`, `description`, `agenda`, `notes`,
-  `startsAt`, `endsAt`, `participantIds`, and `status` (`scheduled`, `completed`,
-  `cancelled`). A supplied participant list replaces membership atomically with
-  the field edits, deduplicates IDs, and retains the owner. Omitting the list
-  preserves membership. Notes-only updates preserve other fields. Returns full
-  `{ meeting }` details.
-- `POST /meetings/{meetingId}/participants` accepts `{ userId }`. Adding an
-  existing participant succeeds without creating a duplicate.
-- `DELETE /meetings/{meetingId}/participants/{userId}` removes membership.
-  The owner cannot be removed. Removing membership does not remove independently
-  assigned action items or the assignee's right to update those items.
+
+### Summaries and action-item suggestions
+
+- `POST /meetings/{meetingId}/summaries` accepts `{ transcriptId }` from the
+  owner for an approved transcript of up to 60,000 characters. A new job returns
+  `202 { meeting }`. Repeats can return the current meeting with an existing job
+  or result. The worker sends the approved text snapshot to Bedrock, validates
+  the response and saves the summary and suggested actions as drafts. Read
+  meeting details to follow generation and retry a failed job.
+- `PATCH /meetings/{meetingId}/summaries/{summaryId}` accepts `{ text, approved }`
+  from the owner for a completed draft. The optional `originalText` is the
+  last-seen saved text. A stale value returns `409`. The original AI output and
+  owner's revision are stored separately. Sharing exposes the reviewed summary
+  to participants. Later edits to a shared summary require `approved: true`.
+- `PATCH /meetings/{meetingId}/action-item-drafts/{draftId}` lets the owner
+  edit a pending suggestion with `{ reviewStatus: "pending", description }`
+  and optional `assigneeId` and `dueAt`. Use `rejected` to dismiss a draft
+  and `pending` to restore a dismissed one. After sharing the summary, send
+  `{ reviewStatus: "accepted", description, assigneeId, dueAt }` to create an
+  action item with a confirmed meeting member and due date. Retries preserve a
+  single action item.
+
+### Action items
+
 - `POST /meetings/{meetingId}/action-items` (owner only) accepts
   `{ description, assigneeId, dueAt }` and returns `201` with full `{ meeting }`
   details. The assignee must be the owner or a participant of that meeting.
-- `GET /action-items` → `{ actionItems }`: items assigned to you plus every item
-  in meetings you own, ordered by due date. Each item includes `meetingTitle`,
-  `meetingStartsAt`, `assigneeName`, `createdByName`, `createdAt`, `updatedAt`,
+- `GET /action-items` returns `{ actionItems }` for items assigned to or created
+  by the caller, plus items in meetings they own, ordered by due date. Each item
+  includes `meetingTitle`, `meetingStartsAt`, `assigneeName`, `createdByName`, `createdAt`, `updatedAt`,
   `completedAt`, and the flags `assignedToMe`, `createdByMe`,
   `canUpdateProgress` and `canManage`. Meeting details return the same shape.
 - `PATCH /action-items/{itemId}` returns `{ actionItem }`. The assignee may send
@@ -192,18 +269,16 @@ Email matching is deliberately not used to claim another profile.
 
 ## Deadline reminders
 
-Assignees who turn on reminders in their profile get one email per open action
-item before it is due.
-
-**When.** `REMINDER_LEAD_MINUTES` before the due time: 24 hours by default,
-set with the Terraform variable `reminder_lead_minutes`. If that moment has
-already passed but the item isn't due yet, for example an item created due in
-3 hours, the reminder goes out about one minute after the item is saved. Items
-already past due get no reminder.
+`REMINDER_LEAD_MINUTES` defaults to 1,440 minutes (24 hours), supplied by the
+Terraform variable `reminder_lead_minutes`. The API schedules a reminder for an
+open or in-progress item with reminders enabled. If the lead time has already
+passed and the deadline is more than one minute away, it schedules delivery
+about one minute after saving. An overdue item or an item due within the next
+minute gets no new reminder.
 
 **Timezone.** Due times are stored as absolute instants. Schedules are created
 with `ScheduleExpressionTimezone = "UTC"`, and the email states the due time in
-UTC (for example `Due: Fri, Jan 09, 2030 at 20:30 UTC`), so it is the same
+UTC (for example `Due: Wed, Jan 09, 2030 at 20:30 UTC`), so it is the same
 wherever the recipient is. The web app shows times in the browser's timezone.
 
 **How it works.**
@@ -216,7 +291,7 @@ wherever the recipient is. The web app shows times in the browser's timezone.
    cancelling an item, turning reminders off, or deleting the meeting cancels
    it. Description and progress-note edits leave it alone.
 2. The schedule invokes the `momentum_reminders` Lambda (`Reminders.py`) with
-   `{ "reminderId" }`. It re-checks the row, the item and the recipient's
+   `{ "reminderId": "<uuid>" }`. It re-checks the row, the item and the recipient's
    preferences, and does nothing if the reminder was already handled.
 3. It publishes to the `meeting-momentum-<env>-reminders` SNS topic with a
    `recipientId` message attribute. Every email subscription has the filter
@@ -225,34 +300,33 @@ wherever the recipient is. The web app shows times in the browser's timezone.
 
 **Recorded status** (`reminders.status`, `error_message`, `sent_at`):
 
-| Status | Meaning |
-| --- | --- |
-| `scheduled` | The schedule exists; `scheduler_name` names it. |
-| `sent` | SNS accepted the message for delivery at `sent_at`. SNS does not report whether the email arrived or was read, so neither is claimed. |
-| `failed` | Scheduling or publishing failed, or the email wasn't confirmed or subscribed. `error_message` says which. |
-| `cancelled` | No longer needed; `error_message` says why. |
+| Status      | Meaning                                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `scheduled` | The schedule exists; `scheduler_name` names it.                                                                                       |
+| `sent`      | SNS accepted the message for delivery at `sent_at`. SNS does not report whether the email arrived or was read, so neither is claimed. |
+| `failed`    | Scheduling or publishing failed, or the email wasn't confirmed or subscribed. `error_message` says which.                             |
+| `cancelled` | No longer needed; `error_message` says why.                                                                                           |
 
 **Confirmation.** SNS only delivers to confirmed email subscriptions. The
-profile page shows *Confirmation needed* until the user clicks the link in the
+profile page shows _Confirmation needed_ until the user clicks the link in the
 "AWS Notification - Subscription Confirmation" email, and offers to resend it.
 A reminder for an unconfirmed address is recorded as `failed`, not `sent`. SNS
 allows one subscription per address on the topic, so two accounts can't share
 a notification email.
 
-**Near-term demo** (no waiting for a real deadline):
+**Near-term demo**
 
 1. On **Profile**, enter your email, turn on reminders, save, and click
-   *Confirm subscription* in the email from AWS Notifications.
+   _Confirm subscription_ in the email from AWS Notifications.
 2. Create a meeting, add an action item assigned to **yourself**, due in about
    10 minutes.
-3. The item shows *Email reminder: Scheduled for* about one minute from now.
-   The email arrives shortly after, and the item then shows *Sent to the email
-   service*.
+3. Look for **Scheduled for** on the item. Once SNS accepts the message, it
+   shows **Sent to the email service**. Check the confirmed inbox.
 
 To demo the 24-hour path instead, deploy with a short lead time, for example
 `TF_VAR_reminder_lead_minutes=5`, and create an item due in 10 minutes.
 
-## Test profile and permission behavior locally
+## Test the backend locally
 
 Start Docker Desktop. From the repository root, create a disposable local database
 and Python environment (Python 3.12 recommended):
@@ -277,36 +351,33 @@ PGPASSWORD=local-test PGDATABASE=mm_api_tests \
 docker stop mm-api-tests
 ```
 
-The API tests create and drop a separate fixture schema. They verify real SQL
-behavior for profile reuse, seed matching, scoped reads, ownership, participant
-management, assignee updates and unauthorized/invalid requests. They do not
-contact AWS. PR checks run them on PostgreSQL 16 and 18 automatically.
+The API tests create and drop a separate fixture schema. They check real SQL
+behavior for profile reuse, search, membership, assignee updates, and
+unauthorized requests. On the video-call release they also cover Chime attendee
+revocation, capture recovery, recording events, transcription, Bedrock draft
+review and reminders. AWS calls are mocked. Run the suite from the same revision
+you intend to deploy. PR checks run it on PostgreSQL 16 and 18 and separately
+verify API Gateway route authorization with Terraform. [PR checks](../.github/workflows/pr-checks.yml)
 
 ### Live verification after deployment
 
-Run Setup from this branch in your own GitHub environment. For an already
-initialized database, select **Verify existing tables**; no schema migration is
-needed for these changes. Do not run schema initialization again on existing tables.
+Open the HTTPS **Website** link from the Setup workflow for the release under test.
 
 1. Sign in with a newly registered account. Open **Profile**, save notification
    preferences, and refresh to confirm persistence.
-2. Create a meeting as account A with participants, agenda, dates and status.
-   Account B must not see it until A adds B in **Edit meeting**. Verify that the
-   saved participant list and other fields survive a refresh.
+2. As A, create a scheduled meeting with an agenda and dates. Verify it is
+   absent from B’s meeting list. Add B in **Participants** and check that B
+   can now open it. Refresh to verify the saved membership and meeting fields.
 3. As B, read that meeting and try an owner-only edit: reading succeeds and editing
    returns `403`. An unrelated account C must receive `404` for its detail URL and
    have no entry for it in the meeting list.
 4. As A, remove B and confirm B can no longer read the meeting. Owning a separate
    meeting must not allow B to edit A's meeting.
 5. Missing/invalid tokens must be rejected by API Gateway. The local tests exercise
-   Lambda's missing-authorizer boundary; live token verification happens in AWS.
-
-Meeting cards open `/meetings/details/?id=<uuid>`. This is a statically exported
-page, so refresh and direct links work on S3 without a Next.js server. Owners can
-edit the meeting and save or clear notes; participants see a read-only view. The
-page also displays existing decisions and action items. Creation/editing of
-those records and the dedicated Action Items screen remain separate tickets.
-
-For live verification, also open a detail link in a new tab, refresh after saving
-notes, and confirm inaccessible/invalid IDs show a recoverable error with a link
-back to Meetings. No database migration or new environment values are required.
+   Lambda's missing-authorizer boundary. Live token verification happens in AWS.
+6. Reinvite B, start a video call as A and join as B. Record a short
+   exchange and end the call. Verify that the meeting completes, the MP4
+   appears in **Recordings**, and transcription starts. Approve the
+   transcript, generate and share a summary, then accept a suggested item
+   assigned to B. As B, open **Action items** and update its progress.
+   [User Guide](../docs/User%20Guide.md)

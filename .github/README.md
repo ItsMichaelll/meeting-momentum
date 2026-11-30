@@ -1,11 +1,13 @@
 # Checks and deployment
 
+Start with the [project README](../README.md) for a project overview or the [user guide](../docs/User%20Guide.md) for the meeting workflows. Contributors use **PR checks** to validate changes and **meeting momentum** to deploy or remove the AWS application.
+
 ## Local formatting and hooks
 
-Install Python 3.10+, Perl, Terraform, pnpm, and the frontend dependencies first. The shared hooks
-work independently of your editor:
+Use Python 3.10+, uv, Perl, Terraform, and the [frontend's Node.js and pnpm versions](../frontend/README.md#prerequisites). From the repository root, install the frontend dependencies and enable the hooks for this clone.
 
 ```sh
+pnpm --dir frontend install --frozen-lockfile
 uv tool install pre-commit==4.7.0
 python3 .github/scripts/install_hooks.py
 ```
@@ -58,35 +60,39 @@ pre-commit run --all-files --hook-stage pre-commit
 
 ## PR checks
 
-Database jobs create an isolated PostgreSQL 16/18 database, run constraints, load
-seed data, and query the required sample-data minimums. API tests use a separate
-fixture schema to verify profile identity, meeting permissions and assignee updates.
-Setup behavior is also unit-tested without AWS credentials.
+The [PR checks workflow](workflows/pr-checks.yml) runs on pull requests targeting `main` and supports manual runs. A newer run on the same ref can cancel one already in progress.
 
-Frontend install, lint, typecheck, and build have separate results. Lint/type
-errors are annotated on source files; a failed check does not prevent the other
-checks from running. The job summary includes failing output and reproduction
-commands. Full logs and ESLint JSON are in the `frontend-diagnostics` artifact.
-A final reporting step fails the job if any check failed.
+Database jobs test PostgreSQL 16 and 18 independently. Each job creates the schema, checks constraints, loads seed data, runs the backend test suite, and queries the sample-data minimums. The tests exercise profile identity, meeting permissions, assignee updates, Chime call access and recording events, and the database initializer. They use a disposable database and mock AWS calls.
 
-Terraform remains check-only: CI prints the formatting diff and fix command,
-continues to validation, and then fails if formatting needs correction. A mocked
-provider test also checks that every application route requires Cognito and has
-CORS preflight configured; it does not call AWS.
+After a successful frontend install, lint, typecheck, and static build report independently. Lint and type errors can produce source annotations. The job summary includes failing output and reproduction commands. The reporting step fails the job if a check failed. The `frontend-diagnostics` artifact retains the available logs and ESLint JSON for seven days.
 
-## Setup / teardown
+Terraform CI checks formatting, initializes with the remote backend disabled, validates the configuration, and runs a mocked provider test for required API routes, Cognito authorization, and CORS preflight. Formatting errors print the diff and fix command and fail the job after the other checks.
 
-Runs targeting the same GitHub environment are serialized and never automatically
-cancelled. Provider, dependency, and build caches avoid repeated downloads/work;
-apply uses the saved plan rather than planning twice. Saved plans and Terraform
-state are never uploaded as diagnostic artifacts.
+## Deploy or remove an AWS environment
 
-Fresh Setup initializes tables and seed data, then queries and verifies counts.
-For an existing database, choose the verification-only checkbox. This reads counts
-without replaying CREATE/INSERT scripts, and fails if required tables/data are
-missing. Counts are printed in the initialization log and job summary.
+### Configure the GitHub environment
 
-These changes reduce workflow overhead. They do not remove AWS's asynchronous
-RDS provisioning or Lambda VPC interface cleanup. The execution role must remain
-available until network cleanup finishes; do not remove that dependency, force
-network-interface deletion, or start overlapping apply/destroy runs.
+The [deployment workflow](workflows/main.yml) requires permission to run Actions, AWS access for the intended deployment, and an existing S3 Terraform state location. Set these values under **Settings → Environments** for the GitHub environment you will select.
+
+- **Variables** — `AWS_REGION` and `TF_STATE_BUCKET`.
+- **Secrets** — `TF_STATE_KEY` (the full state-object key), `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`.
+
+Use the same AWS account, region, state bucket, and key for the lifetime of a deployment. The GitHub environment selects credentials and controls concurrency. Several AWS resources have fixed names, including the `app-db` RDS instance. A second environment pointing at the same account and region can therefore collide with the first. The deployment identity needs access to the state object and its S3 lock file, permission to provision the stack, and permission to look up or create the Chime SDK media pipelines service-linked role.
+
+### Run Setup
+
+1. Open **Actions → meeting momentum → Run workflow**. Select the release branch (normally `main`), choose **Terraform_apply** for **Terraform action**, and choose **Environment to use**.
+2. For a fresh database, leave **Verify existing tables instead of creating schema and sample data** unchecked. Setup runs [schema.sql](../backend/db/schema.sql) and [seed.sql](../backend/db/seed.sql). For an existing database already on this release’s schema, check the box. Verification reads sample-data counts. A database that predates video calling needs a separate schema migration, including the `video_calls` table, before this release can use it. The count check can succeed on the older schema.
+3. Wait for **Terraform Apply**, **Initialize or verify database sample data**, and **Deploy frontend** to succeed. The job summary shows **Verified database sample data** and the HTTPS CloudFront link under **Website**. The frontend deployment writes `auth-config.json` with the Cognito and API outputs and syncs the static site to S3. Open **Website** to use the deployed application.
+
+### Run Teardown
+
+Select the same branch and GitHub environment and choose **Terraform_destroy**. Verify the account and state key before starting. Destroy automatically approves removal of the stack, including the CloudFront distribution, Cognito pool and accounts, database, and application buckets and their contents. RDS skips the final snapshot. The schema checkbox applies only to Setup.
+
+Wait for **Terraform Destroy** to succeed and check its resource count in the log. The existing Terraform state bucket and the account-wide Chime recording service-linked role remain available for future deployments. To create a fresh stack again, run Setup with the schema checkbox unchecked.
+
+### Job timing and caches
+
+The deployment job has a 45-minute limit. Deployments targeting the same GitHub environment run one at a time, and a new run lets the active run finish. Terraform waits up to five minutes to acquire the state lock. Apply uses its saved plan. Both actions cache Terraform providers, pip downloads, and the Linux Lambda package. Apply also caches the pnpm store and the Next.js build cache. The plan stays on the runner and Terraform state stays in the configured backend.
+
+The **Infrastructure timing** summary points to the apply or destroy logs for per-resource waits. RDS provisioning and cleanup of Lambda-managed network interfaces can take several minutes. Leave the Lambda execution role available while networking cleanup finishes and allow the active run to complete.
