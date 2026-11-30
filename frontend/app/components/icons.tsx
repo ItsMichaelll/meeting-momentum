@@ -19,8 +19,40 @@ type IconName =
   | "share"
   | "search"
   | "trash"
-  | "refresh";
+  | "refresh"
+  | "mic"
+  | "mic-off"
+  | "video-camera"
+  | "video-camera-off";
+const mic = (
+  <>
+    <rect x="9" y="3" width="6" height="11" rx="3" />
+    <path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6" />
+  </>
+);
+const camera = (
+  <>
+    <rect x="3" y="6" width="12" height="12" rx="2" />
+    <path d="m15 10 6-4v12l-6-4" />
+  </>
+);
+const slash = <path d="m3 3 18 18" />;
+
 const paths: Record<IconName, ReactNode> = {
+  mic,
+  "mic-off": (
+    <>
+      {mic}
+      {slash}
+    </>
+  ),
+  "video-camera": camera,
+  "video-camera-off": (
+    <>
+      {camera}
+      {slash}
+    </>
+  ),
   more: (
     <g fill="currentColor" stroke="none">
       <circle cx="5" cy="12" r="1.8" />
