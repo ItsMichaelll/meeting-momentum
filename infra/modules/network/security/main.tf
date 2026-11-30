@@ -109,3 +109,31 @@ resource "aws_vpc_endpoint" "ai" {
   private_dns_enabled = true
   tags                = { Name = "${var.name}-${each.key}" }
 }
+
+# The API creates calls and recordings here. Call audio and video do not use
+# this path: browsers connect directly to Chime.
+resource "aws_security_group" "video_endpoints" {
+  name_prefix = "${var.name}-video-"
+  description = "Private Chime SDK API access from application functions"
+  vpc_id      = var.vpc_id
+}
+
+data "aws_vpc_endpoint_service" "video" {
+  for_each     = toset(["meetings-chime", "media-pipelines-chime"])
+  service      = each.key
+  service_type = "Interface"
+}
+
+resource "aws_vpc_endpoint" "video" {
+  for_each          = data.aws_vpc_endpoint_service.video
+  vpc_id            = var.vpc_id
+  service_name      = each.value.service_name
+  vpc_endpoint_type = "Interface"
+  subnet_ids = [
+    for index, id in var.subnet_ids : id
+    if contains(each.value.availability_zones, var.subnet_azs[index])
+  ]
+  security_group_ids  = [aws_security_group.video_endpoints.id]
+  private_dns_enabled = true
+  tags                = { Name = "${var.name}-${each.key}" }
+}

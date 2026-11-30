@@ -71,7 +71,7 @@ jobs:
         run: |
           # Lambda provides boto3; install it only on the runner for this check.
           python -m pip install --disable-pip-version-check boto3
-          python -c "import psycopg2, Handler, InitSchema, VerifySeed, TranscribeEvents, BedrockJobs, Reminders; print('Lambda package imports successfully')"
+          python -c "import psycopg2, Handler, InitSchema, VerifySeed, TranscribeEvents, BedrockJobs, Reminders, VideoEvents; print('Lambda package imports successfully')"
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -140,6 +140,13 @@ jobs:
 
       - name: Terraform Validate
         run: terraform validate -no-color
+
+      # AWS allows one copy per account and it is free, so it stays after Teardown.
+      - name: Ensure Chime recording service role
+        if: inputs.action == 'Terraform_apply'
+        run: |
+          aws iam get-role --role-name AWSServiceRoleForAmazonChimeSDKMediaPipelines >/dev/null 2>&1 ||
+            aws iam create-service-linked-role --aws-service-name mediapipelines.chime.amazonaws.com
 
       # Apply this saved plan rather than refreshing and planning a second time.
       # The plan may contain sensitive values: do not upload it as an artifact.

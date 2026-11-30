@@ -21,3 +21,7 @@ output "reminders_endpoint_security_group_id" {
 output "ai_endpoint_security_group_id" {
   value = module.security.ai_endpoint_security_group_id
 }
+
+output "video_endpoint_security_group_id" {
+  value = module.security.video_endpoint_security_group_id
+}

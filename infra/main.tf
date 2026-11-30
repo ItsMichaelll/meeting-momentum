@@ -6,12 +6,18 @@ module "s3_frontend" {
   name   = "${var.project_name}-${var.environment}-site-${data.aws_caller_identity.current.account_id}"
 }
 
+module "cloudfront" {
+  source           = "./modules/cloudfront"
+  name             = "${var.project_name}-${var.environment}-site"
+  website_endpoint = module.s3_frontend.website_endpoint
+}
+
 module "s3_media" {
   source = "./modules/s3-media"
   name   = "${var.project_name}-${var.environment}-media-${data.aws_caller_identity.current.account_id}"
 
   # The deployed site, plus the local dev server described in frontend/README.md.
-  allowed_origins = [module.s3_frontend.website_url, "http://localhost:3000"]
+  allowed_origins = [module.cloudfront.website_url, module.s3_frontend.website_url, "http://localhost:3000"]
 }
 
 module "transcribe" {
@@ -95,7 +101,7 @@ module "lambda" {
   reminder_schedule_arn_pattern = module.reminder_scheduler.schedule_arn_pattern
   reminder_scheduler_role_arn   = module.reminder_scheduler.role_arn
   reminder_lead_minutes         = var.reminder_lead_minutes
-  site_url                      = module.s3_frontend.website_url
+  site_url                      = module.cloudfront.website_url
 }
 
 resource "aws_vpc_security_group_ingress_rule" "secrets_from_lambda" {
@@ -148,6 +154,14 @@ resource "aws_vpc_security_group_ingress_rule" "db_from_lambda" {
 
 resource "aws_vpc_security_group_ingress_rule" "ai_from_lambda" {
   security_group_id            = module.network.ai_endpoint_security_group_id
+  referenced_security_group_id = module.lambda.security_group_id
+  from_port                    = 443
+  to_port                      = 443
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "video_from_lambda" {
+  security_group_id            = module.network.video_endpoint_security_group_id
   referenced_security_group_id = module.lambda.security_group_id
   from_port                    = 443
   to_port                      = 443

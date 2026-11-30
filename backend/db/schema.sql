@@ -161,6 +161,31 @@ CREATE TABLE reminders (
     CHECK (status <> 'scheduled' OR (scheduler_name IS NOT NULL AND btrim(scheduler_name) <> '')),
     CHECK (status <> 'failed' OR (error_message IS NOT NULL AND btrim(error_message) <> ''))
 );
+-- One Chime SDK call per row. At most one call per meeting is live at a time.
+CREATE TABLE video_calls (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid (),
+    meeting_id uuid NOT NULL REFERENCES meetings (id) ON DELETE RESTRICT,
+    started_by uuid NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+    chime_meeting_id text NOT NULL UNIQUE CHECK (btrim(chime_meeting_id) <> ''),
+    chime_meeting_arn text NOT NULL CHECK (btrim(chime_meeting_arn) <> ''),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'ended')),
+    recording_status text NOT NULL DEFAULT 'none' CHECK (recording_status IN ('none', 'recording', 'processing', 'ready', 'failed')),
+    capture_pipeline_id text,
+    capture_pipeline_arn text,
+    concatenation_pipeline_id text,
+    recording_file_id uuid,
+    ended_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (recording_file_id, meeting_id) REFERENCES uploaded_files (id, meeting_id) ON DELETE RESTRICT,
+    CHECK ((status = 'ended') = (ended_at IS NOT NULL)),
+    CHECK (recording_status <> 'ready' OR recording_file_id IS NOT NULL),
+    CHECK (recording_status = 'none' OR capture_pipeline_id IS NOT NULL)
+);
+CREATE UNIQUE INDEX video_calls_one_active_idx ON video_calls (meeting_id) WHERE status = 'active';
+CREATE INDEX video_calls_meeting_idx ON video_calls (meeting_id, created_at DESC);
+CREATE INDEX video_calls_capture_idx ON video_calls (capture_pipeline_id);
+CREATE INDEX video_calls_concatenation_idx ON video_calls (concatenation_pipeline_id);
 CREATE INDEX meetings_owner_start_idx ON meetings (owner_id, starts_at DESC);
 CREATE INDEX meetings_start_idx ON meetings (starts_at DESC);
 CREATE INDEX participants_user_idx ON meeting_participants (user_id, meeting_id);
@@ -190,7 +215,7 @@ DO $$
 DECLARE
     table_name text;
 BEGIN
-    FOREACH table_name IN ARRAY ARRAY['users', 'meetings', 'decisions', 'uploaded_files', 'ai_results', 'action_item_drafts', 'action_items', 'reminders'] LOOP
+    FOREACH table_name IN ARRAY ARRAY['users', 'meetings', 'decisions', 'uploaded_files', 'ai_results', 'action_item_drafts', 'action_items', 'reminders', 'video_calls'] LOOP
         EXECUTE format('CREATE TRIGGER maintain_updated_at BEFORE UPDATE ON %I '
             'FOR EACH ROW EXECUTE FUNCTION set_updated_at()', table_name);
     END LOOP;

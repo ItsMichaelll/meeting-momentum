@@ -36,7 +36,53 @@ resource "aws_s3_bucket_cors_configuration" "this" {
   }
 }
 
+# Raw call chunks are only needed until Chime joins them into one MP4.
+resource "aws_s3_bucket_lifecycle_configuration" "video_capture" {
+  bucket = aws_s3_bucket.this.id
+
+  rule {
+    id     = "expire-video-capture-chunks"
+    status = "Enabled"
+
+    filter {
+      prefix = "video-capture/"
+    }
+
+    expiration {
+      days = 2
+    }
+  }
+}
+
+data "aws_caller_identity" "current" {}
+
 data "aws_iam_policy_document" "tls_only" {
+  statement {
+    # Concatenation reads the capture chunks back from this same bucket, so
+    # Chime also needs to list and read them, not just write.
+    sid       = "AllowChimeMediaPipelines"
+    effect    = "Allow"
+    actions   = ["s3:PutObject", "s3:PutObjectAcl", "s3:GetObject", "s3:ListBucket"]
+    resources = [aws_s3_bucket.this.arn, "${aws_s3_bucket.this.arn}/*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["mediapipelines.chime.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:aws:chime:*:${data.aws_caller_identity.current.account_id}:*"]
+    }
+  }
+
   statement {
     sid       = "DenyInsecureTransport"
     effect    = "Deny"

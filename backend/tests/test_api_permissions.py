@@ -13,7 +13,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from uuid import uuid4
 
 
@@ -81,6 +81,11 @@ class ApiPermissionTests(unittest.TestCase):
         )
         cls.reminders = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.reminders)
+        spec = importlib.util.spec_from_file_location(
+            "video_events", BACKEND / "VideoEvents.py"
+        )
+        cls.video_events = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.video_events)
         cls.db = psycopg2.connect("")
         cls.schema = "api_test_" + uuid4().hex
         cls.db.autocommit = True
@@ -184,6 +189,363 @@ class ApiPermissionTests(unittest.TestCase):
         with self.db, self.db.cursor() as cur:
             cur.execute(query, params)
             return cur.fetchone()[0]
+
+    def video_clients(self):
+        """Fake Chime clients that still enforce the real AWS request shapes."""
+        import boto3
+        from botocore.validate import ParamValidator
+
+        def checked(service, operation, result):
+            model = boto3.client(
+                service,
+                region_name="us-east-1",
+                aws_access_key_id="test",
+                aws_secret_access_key="test",
+            ).meta.service_model.operation_model(operation)
+
+            def call(**params):
+                report = ParamValidator().validate(params, model.input_shape)
+                self.assertFalse(report.has_errors(), report.generate_report())
+                return result
+
+            return MagicMock(side_effect=call)
+
+        arn = "arn:aws:chime:us-east-1:111111111111:meeting/chime-meeting"
+        chime = MagicMock()
+        chime.create_meeting = checked(
+            "chime-sdk-meetings",
+            "CreateMeeting",
+            {"Meeting": {"MeetingId": "chime-meeting", "MeetingArn": arn}},
+        )
+        chime.get_meeting.return_value = {
+            "Meeting": {"MeetingId": "chime-meeting", "MeetingArn": arn}
+        }
+        chime.create_attendee = checked(
+            "chime-sdk-meetings",
+            "CreateAttendee",
+            {"Attendee": {"AttendeeId": "attendee", "JoinToken": "token"}},
+        )
+        pipelines = MagicMock()
+        pipelines.create_media_capture_pipeline = checked(
+            "chime-sdk-media-pipelines",
+            "CreateMediaCapturePipeline",
+            {
+                "MediaCapturePipeline": {
+                    "MediaPipelineId": "capture-id",
+                    "MediaPipelineArn": "arn:aws:chime:us-east-1:111111111111:media-pipeline/capture-id",
+                }
+            },
+        )
+        pipelines.create_media_concatenation_pipeline = checked(
+            "chime-sdk-media-pipelines",
+            "CreateMediaConcatenationPipeline",
+            {"MediaConcatenationPipeline": {"MediaPipelineId": "concat-id"}},
+        )
+        transcribe = MagicMock()
+        s3 = MagicMock()
+        fakes = [
+            patch.object(self.handler, "_chime", return_value=chime),
+            patch.object(self.handler, "_media_pipelines", return_value=pipelines),
+            patch.object(self.handler, "_s3", return_value=s3),
+            patch.object(self.video_events.Handler, "_get_conn", return_value=self.db),
+            patch.object(self.video_events.Handler, "_s3", return_value=s3),
+            patch.object(
+                self.video_events.Handler, "_transcribe", return_value=transcribe
+            ),
+            patch.dict(
+                os.environ,
+                {
+                    "AWS_REGION": "us-east-1",
+                    "MEDIA_BUCKET": "media",
+                    "TRANSCRIPT_BUCKET": "transcripts",
+                    "TRANSCRIBE_VOCABULARY": "vocabulary",
+                },
+            ),
+        ]
+        for fake in fakes:
+            fake.start()
+            self.addCleanup(fake.stop)
+        return chime, pipelines, transcribe, s3
+
+    def recording_event(self, call_id, meeting_id=MEETING):
+        key = f"video-recordings/{meeting_id}/{call_id}/audio/concat-id.mp4"
+        return {
+            "Records": [
+                {
+                    "s3": {
+                        "bucket": {"name": "media"},
+                        "object": {"key": key, "size": 1234},
+                    }
+                }
+            ]
+        }
+
+    def test_video_call_access_follows_meeting_roles(self):
+        chime, _, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        self.assertEqual(self.call("POST", path, "member")[0], 409)
+        self.assertEqual(self.call("POST", path, "outsider")[0], 404)
+        status, started = self.call("POST", path)
+        self.assertEqual(status, 200)
+        status, joined = self.call("POST", path, "member")
+        self.assertEqual(status, 200)
+        self.assertEqual(joined["callId"], started["callId"])
+        chime.create_meeting.assert_called_once()
+        self.assertEqual(self.call("DELETE", path, "member")[0], 403)
+        self.assertEqual(self.call("POST", f"{path}/recording", "member")[0], 403)
+        self.assertTrue(self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]["active"])
+        status, ended = self.call("DELETE", path)
+        self.assertEqual(status, 200)
+        self.assertFalse(ended["meeting"]["videoCall"]["active"])
+        chime.delete_meeting.assert_called_once_with(MeetingId="chime-meeting")
+
+    def test_removing_participant_revokes_only_their_chime_attendee(self):
+        chime, _, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}"
+        self.assertEqual(self.call("POST", f"{path}/video-call")[0], 200)
+        self.assertEqual(self.call("POST", f"{path}/video-call", "member")[0], 200)
+        chime.list_attendees.side_effect = [
+            {
+                "Attendees": [{"AttendeeId": "owner-attendee", "ExternalUserId": OWNER}],
+                "NextToken": "next-page",
+            },
+            {"Attendees": [{"AttendeeId": "member-attendee", "ExternalUserId": MEMBER}]},
+        ]
+
+        self.assertEqual(self.call("DELETE", f"{path}/participants/{MEMBER}")[0], 200)
+        self.assertEqual(
+            chime.list_attendees.call_args_list,
+            [
+                call(MeetingId="chime-meeting", MaxResults=100),
+                call(MeetingId="chime-meeting", MaxResults=100, NextToken="next-page"),
+            ],
+        )
+        chime.delete_attendee.assert_called_once_with(
+            MeetingId="chime-meeting", AttendeeId="member-attendee"
+        )
+        self.assertEqual(self.call("POST", f"{path}/video-call", "member")[0], 404)
+        self.assertEqual(chime.create_attendee.call_count, 2)
+        chime.delete_meeting.assert_not_called()
+
+    def test_bulk_participant_removal_retries_failed_chime_revocation(self):
+        chime, _, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}"
+        self.assertEqual(self.call("POST", f"{path}/video-call")[0], 200)
+        chime.list_attendees.return_value = {
+            "Attendees": [{"AttendeeId": "member-attendee", "ExternalUserId": MEMBER}],
+        }
+        chime.delete_attendee.side_effect = aws_error(
+            "ServiceUnavailableException", "DeleteAttendee"
+        )
+
+        update = {"participantIds": []}
+        self.assertEqual(self.call("PATCH", path, body=update)[0], 503)
+        self.assertEqual(self.call("GET", path, "member")[0], 200)
+
+        chime.delete_attendee.side_effect = aws_error(
+            "NotFoundException", "DeleteAttendee"
+        )
+        self.assertEqual(self.call("PATCH", path, body=update)[0], 200)
+        self.assertEqual(self.call("GET", path, "member")[0], 404)
+        self.assertEqual(chime.delete_attendee.call_count, 2)
+
+    def test_video_recording_becomes_a_transcribed_recording_once(self):
+        _, pipelines, transcribe, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        call_id = self.call("POST", path)[1]["callId"]
+        status, data = self.call("POST", f"{path}/recording")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["meeting"]["videoCall"]["recordingStatus"], "recording")
+        self.assertFalse(data["meeting"]["videoCall"]["recordingSetupPending"])
+        self.assertEqual(self.call("POST", f"{path}/recording")[0], 200)
+        pipelines.create_media_capture_pipeline.assert_called_once()
+        pipelines.create_media_concatenation_pipeline.assert_called_once()
+        status, data = self.call("DELETE", f"{path}/recording")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["meeting"]["videoCall"]["recordingStatus"], "processing")
+        pipelines.delete_media_capture_pipeline.assert_called_once_with(
+            MediaPipelineId="capture-id"
+        )
+        event_data = self.recording_event(call_id)
+        self.assertEqual(self.video_events.lambda_handler(event_data, None)["updated"], 1)
+        self.assertEqual(self.video_events.lambda_handler(event_data, None)["updated"], 0)
+        transcribe.start_transcription_job.assert_called_once()
+        meeting = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]
+        self.assertEqual(meeting["videoCall"]["recordingStatus"], "ready")
+        self.assertEqual(len(meeting["recordings"]), 1)
+
+    def test_video_recording_setup_resumes_after_timeout(self):
+        from botocore.exceptions import ReadTimeoutError
+
+        _, pipelines, transcribe, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        recording_path = f"{path}/recording"
+        call_id = self.call("POST", path)[1]["callId"]
+        concatenate = pipelines.create_media_concatenation_pipeline
+        create_concatenation = concatenate.side_effect
+
+        # A Lambda timeout interrupts the handler after capture was committed.
+        concatenate.side_effect = SystemExit("Lambda timed out")
+        with self.assertRaises(SystemExit):
+            self.call("POST", recording_path)
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertTrue(call["recordingSetupPending"])
+
+        # A later request can also lose its response from Chime.
+        concatenate.side_effect = ReadTimeoutError(endpoint_url="https://chime.test")
+        self.assertEqual(self.call("POST", recording_path)[0], 503)
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertTrue(call["recordingSetupPending"])
+        pipelines.delete_media_capture_pipeline.assert_not_called()
+
+        concatenate.side_effect = create_concatenation
+        status, data = self.call("POST", recording_path)
+        self.assertEqual(status, 200)
+        self.assertFalse(data["meeting"]["videoCall"]["recordingSetupPending"])
+        pipelines.create_media_capture_pipeline.assert_called_once()
+        self.assertEqual(concatenate.call_count, 3)
+        self.assertEqual(concatenate.call_args.kwargs["ClientRequestToken"], call_id)
+        for attempt in concatenate.call_args_list:
+            self.assertEqual(attempt, concatenate.call_args)
+
+        self.assertEqual(self.call("DELETE", recording_path)[0], 200)
+        self.video_events.lambda_handler(self.recording_event(call_id), None)
+        transcribe.start_transcription_job.assert_called_once()
+        meeting = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]
+        self.assertEqual(meeting["videoCall"]["recordingStatus"], "ready")
+        self.assertEqual(len(meeting["recordings"]), 1)
+
+    def test_recording_setup_cannot_resume_after_stop(self):
+        _, pipelines, _, _ = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        recording_path = f"{path}/recording"
+        self.call("POST", path)
+        start_capture = self.handler._start_video_capture
+
+        def capture_then_stop(*args):
+            start_capture(*args)
+            with self.db.cursor(cursor_factory=self.handler.RealDictCursor) as cur:
+                meeting = self.handler._meeting(
+                    cur, MEETING, OWNER, owner_only=True, lock=True, editing=True
+                )
+                stopped = self.handler._stop_video_recording(cur, meeting, OWNER)
+                self.assertEqual(stopped["statusCode"], 200)
+            self.db.commit()
+
+        with patch.object(
+            self.handler, "_start_video_capture", side_effect=capture_then_stop
+        ):
+            self.assertEqual(self.call("POST", recording_path)[0], 409)
+        self.assertEqual(self.call("POST", recording_path)[0], 409)
+        pipelines.create_media_concatenation_pipeline.assert_not_called()
+
+    def test_chime_events_settle_calls_and_failed_recordings(self):
+        self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        self.call("POST", path)
+        self.call("POST", f"{path}/recording")
+        self.video_events.lambda_handler(
+            {
+                "source": "aws.chime",
+                "detail": {
+                    "eventType": "chime:MeetingEnded",
+                    "meetingId": "chime-meeting",
+                },
+            },
+            None,
+        )
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertFalse(call["active"])
+        self.assertEqual(call["recordingStatus"], "processing")
+        self.video_events.lambda_handler(
+            {
+                "source": "aws.chime",
+                "detail": {
+                    "eventType": "chime:MediaPipelinePermanentFailure",
+                    "mediaPipelineId": "concat-id",
+                },
+            },
+            None,
+        )
+        call = self.call("GET", f"/meetings/{MEETING}")[1]["meeting"]["videoCall"]
+        self.assertEqual(call["recordingStatus"], "failed")
+
+    def test_recordings_upload_only_to_completed_meetings(self):
+        storage = MagicMock()
+        body = {
+            "fileName": "Weekly sync.mp4",
+            "contentType": "video/mp4",
+            "sizeBytes": 1234,
+        }
+        path = f"/meetings/{MEETING}/recordings"
+        with (
+            patch.dict(os.environ, self.AWS_ENV),
+            patch.object(self.handler, "_s3", return_value=storage),
+        ):
+            self.assertEqual(self.call("POST", path, body=body)[0], 409)
+            self.call("PATCH", f"/meetings/{MEETING}", body={"status": "cancelled"})
+            self.assertEqual(self.call("POST", path, body=body)[0], 409)
+        storage.generate_presigned_post.assert_not_called()
+        self.assertEqual(self.scalar("SELECT count(*) FROM uploaded_files"), 0)
+
+    def test_ended_video_call_allows_upload_and_transcription(self):
+        _, _, _, s3 = self.video_clients()
+        s3.generate_presigned_post.return_value = {
+            "url": "https://media.example/",
+            "fields": {"key": "k"},
+        }
+        s3.head_object.return_value = {"ContentLength": 1234}
+        transcriber = MagicMock()
+        path = f"/meetings/{MEETING}"
+        body = {
+            "fileName": "Call.mp4",
+            "contentType": "video/mp4",
+            "sizeBytes": 1234,
+        }
+        self.call("POST", f"{path}/video-call")
+        self.assertEqual(self.call("POST", f"{path}/recordings", body=body)[0], 409)
+        status, ended = self.call("DELETE", f"{path}/video-call")
+        self.assertEqual(status, 200)
+        self.assertEqual(ended["meeting"]["status"], "completed")
+        with patch.object(self.handler, "_transcribe", return_value=transcriber):
+            status, started = self.call("POST", f"{path}/recordings", body=body)
+            self.assertEqual(status, 201)
+            finish = f"{path}/recordings/{started['recordingId']}"
+            self.assertEqual(self.call("PATCH", finish)[0], 200)
+        transcriber.start_transcription_job.assert_called_once()
+
+    def test_chime_end_event_completes_only_scheduled_meetings(self):
+        self.video_clients()
+        path = f"/meetings/{MEETING}"
+        end_event = {
+            "source": "aws.chime",
+            "detail": {"eventType": "chime:MeetingEnded", "meetingId": "chime-meeting"},
+        }
+        self.call("POST", f"{path}/video-call")
+        self.video_events.lambda_handler(end_event, None)
+        self.assertEqual(self.call("GET", path)[1]["meeting"]["status"], "completed")
+        self.call("PATCH", path, body={"status": "cancelled"})
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE video_calls SET status = 'active', ended_at = NULL WHERE meeting_id = %s",
+                (MEETING,),
+            )
+        self.video_events.lambda_handler(end_event, None)
+        self.assertEqual(self.call("GET", path)[1]["meeting"]["status"], "cancelled")
+
+    def test_deleting_meeting_ends_call_and_discards_late_recording(self):
+        chime, _, transcribe, s3 = self.video_clients()
+        path = f"/meetings/{MEETING}/video-call"
+        call_id = self.call("POST", path)[1]["callId"]
+        self.call("POST", f"{path}/recording")
+        self.assertEqual(self.call("DELETE", f"/meetings/{MEETING}")[0], 200)
+        chime.delete_meeting.assert_called_once_with(MeetingId="chime-meeting")
+        self.assertEqual(self.scalar("SELECT count(*) FROM video_calls"), 0)
+        event_data = self.recording_event(call_id)
+        self.assertEqual(self.video_events.lambda_handler(event_data, None)["updated"], 0)
+        key = event_data["Records"][0]["s3"]["object"]["key"]
+        s3.delete_object.assert_called_with(Bucket="media", Key=key)
+        transcribe.start_transcription_job.assert_not_called()
 
     def test_owner_permanently_deletes_meeting_and_linked_records(self):
         with self.db, self.db.cursor() as cur:
@@ -344,6 +706,10 @@ class ApiPermissionTests(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/meetings/{MEETING}")[0], 404)
 
     def start_upload(self, subject="owner", **overrides):
+        with self.db, self.db.cursor() as cur:
+            cur.execute(
+                "UPDATE meetings SET status = 'completed' WHERE id = %s", (MEETING,)
+            )
         body = {"fileName": "Weekly sync.mp4", "contentType": "video/mp4"}
         body["sizeBytes"] = 1234
         body.update(overrides)

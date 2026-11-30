@@ -148,9 +148,25 @@ export type MeetingDetails = MeetingSummary & {
     createdAt: string;
   }[];
   actionItems: ActionItem[];
+  // The newest video call. Absent when the deployed API predates video calls.
+  videoCall?: VideoCall | null;
   // Absent when the deployed API predates recording uploads.
   recordings?: Recording[];
   summaries?: MeetingSummaryDraft[];
+};
+export type VideoRecordingStatus =
+  "none" | "recording" | "processing" | "ready" | "failed";
+export type VideoCall = {
+  id: string;
+  active: boolean;
+  recordingStatus: VideoRecordingStatus;
+  recordingSetupPending?: boolean;
+};
+export type VideoCallSession = {
+  callId: string;
+  recordingStatus: VideoRecordingStatus;
+  // Chime's own meeting and attendee objects, passed to its browser SDK.
+  session: { meeting: unknown; attendee: unknown };
 };
 export type Recording = {
   id: string;
@@ -246,6 +262,32 @@ export function updateMeeting(
     method: "PATCH",
     body: JSON.stringify(meeting),
   });
+}
+
+const videoCallPath = (meetingId: string) =>
+  `/meetings/${encodeURIComponent(meetingId)}/video-call`;
+
+// The owner's first join starts the call; participants join a live call.
+export function joinVideoCall(meetingId: string): Promise<VideoCallSession> {
+  return request(videoCallPath(meetingId), { method: "POST" });
+}
+
+export function endVideoCall(
+  meetingId: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(videoCallPath(meetingId), { method: "DELETE" });
+}
+
+export function startVideoRecording(
+  meetingId: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(`${videoCallPath(meetingId)}/recording`, { method: "POST" });
+}
+
+export function stopVideoRecording(
+  meetingId: string,
+): Promise<{ meeting: MeetingDetails }> {
+  return request(`${videoCallPath(meetingId)}/recording`, { method: "DELETE" });
 }
 
 export const MAX_DECISION_LENGTH = 2000;

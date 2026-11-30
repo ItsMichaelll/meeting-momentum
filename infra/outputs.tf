@@ -1,6 +1,6 @@
 output "website_url" {
-  description = "Public URL of the frontend static website."
-  value       = module.s3_frontend.website_url
+  description = "Public HTTPS URL of the website."
+  value       = module.cloudfront.website_url
 }
 
 output "frontend_bucket" {

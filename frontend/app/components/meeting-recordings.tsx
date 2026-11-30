@@ -49,6 +49,8 @@ export function MeetingRecordings({
   const [fileError, setFileError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const canUpload = meeting.canManage && !meeting.deleting;
+  // The API only accepts recordings for completed meetings.
+  const uploadOpen = canUpload && meeting.status === "completed";
   const recordings = meeting.recordings ?? [];
   // Uploads run in the app-wide provider, so they continue if the user leaves
   // this page; finished uploads update the meeting while it is open.
@@ -159,7 +161,7 @@ export function MeetingRecordings({
           Recordings
         </h2>
         <span className="meeting-count">{recordings.length}</span>
-        {canUpload && (
+        {uploadOpen && (
           <button
             type="button"
             className="button button-secondary action-add recording-upload-button"
@@ -187,13 +189,23 @@ export function MeetingRecordings({
               if (file) upload(file);
             }}
           />
-          <div className="recording-upload-help">
-            <p id="recording-upload-format">
-              Choose an MP4 up to 2 GB. Upload starts as soon as you select the
-              file.
-            </p>
-            <p id="recording-upload-hint">{recordingUploadGuidance}</p>
-          </div>
+          {uploadOpen ? (
+            <div className="recording-upload-help">
+              <p id="recording-upload-format">
+                Choose an MP4 up to 2 GB. Upload starts as soon as you select
+                the file.
+              </p>
+              <p id="recording-upload-hint">{recordingUploadGuidance}</p>
+            </div>
+          ) : (
+            !active && (
+              <p className="auth-hint">
+                {meeting.status === "cancelled"
+                  ? "Cancelled meetings can't have recordings uploaded."
+                  : "You can upload a recording once this meeting is completed."}
+              </p>
+            )
+          )}
           <p
             className="recording-upload-status notes-saved"
             role="status"
