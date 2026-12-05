@@ -6,7 +6,13 @@ import type {
   MeetingSessionStatus,
   VideoTileState,
 } from "amazon-chime-sdk-js";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   endVideoCall,
   fetchMeeting,
@@ -16,15 +22,37 @@ import {
   type MeetingDetails,
 } from "../lib/api";
 import type { ApplyMeetingPatch } from "../lib/meeting-changes";
+import { Icon } from "./icons";
+import { InPageLink } from "./in-page-link";
+import { MeetingDialog, MeetingDialogTrigger } from "./meeting-dialog";
+import { PendingLabel } from "./pending-label";
 import { WorkStatus } from "./work-status";
 
 // Chime reports call changes to the backend, so the page checks for them.
 const CALL_REFRESH_MS = 10_000;
 
+type Connection = "idle" | "connecting" | "connected" | "reconnecting";
+type Device = "microphone" | "camera";
+type OwnerAction = "record" | "retry" | "stop" | "end";
 type Tile = { id: number; local: boolean; userId: string | null };
 
 const message = (error: unknown, fallback: string) =>
   error instanceof Error && error.message ? error.message : fallback;
+
+function deviceError(error: unknown, device: Device) {
+  if (error instanceof Error) {
+    if (error.name === "NotAllowedError" || error.name === "SecurityError") {
+      return `Access to your ${device} is blocked. Allow it in your browser's site settings, then try again.`;
+    }
+    if (error.name === "NotFoundError") {
+      return `No ${device} was found. Connect one and try again.`;
+    }
+    if (error.name === "NotReadableError") {
+      return `We couldn't open your ${device}. Check that another app isn't using it, then try again.`;
+    }
+  }
+  return `We couldn't turn on your ${device}. Check that it's connected and allowed in your browser, then try again.`;
+}
 
 // Device IDs stay hidden until the browser has been granted access.
 async function requestDevice(kind: "audio" | "video") {
@@ -68,10 +96,29 @@ export function MeetingVideo({
 }) {
   const [audioVideo, setAudioVideo] = useState<AudioVideoFacade | null>(null);
   const [tiles, setTiles] = useState<Tile[]>([]);
-  const [muted, setMuted] = useState(false);
-  const [hasMic, setHasMic] = useState(true);
+  const [micOn, setMicOn] = useState(false);
+  const [connection, setConnection] = useState<Connection>("idle");
   const [cameraOn, setCameraOn] = useState(false);
-  const [pending, setPending] = useState(false);
+  const [devicePending, setDevicePending] = useState<Device | null>(null);
+  const [deviceFailure, setDeviceFailure] = useState<Device | null>(null);
+  const [ownerPending, setOwnerPending] = useState<OwnerAction | null>(null);
+  const [confirmation, setConfirmation] = useState<"record" | "end" | null>(
+    null,
+  );
+  const [confirmationError, setConfirmationError] = useState("");
+  const ownerBusy = useRef(false);
+  const deviceBusy = useRef(false);
+  const microphoneStarted = useRef(false);
+  const updateRevision = useRef(0);
+  const endedCallId = useRef<string | null>(null);
+  const mounted = useRef(true);
+  const focusNext = useRef(false);
+  const joinButton = useRef<HTMLButtonElement>(null);
+  const cancelJoinButton = useRef<HTMLButtonElement>(null);
+  const microphoneButton = useRef<HTMLButtonElement>(null);
+  const recordingStatus = useRef<HTMLDivElement>(null);
+  const focusRecording = useRef(false);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const joinAttempt = useRef<AbortController | null>(null);
@@ -89,9 +136,16 @@ export function MeetingVideo({
   const canStartRecording =
     canManage && (call?.recordingStatus === "none" || setupPending);
 
+  const canJoin =
+    !meeting.deleting &&
+    (live || (canManage && meeting.status !== "cancelled"));
+  const inCall = connection === "connected" || connection === "reconnecting";
+
   const release = useCallback(async () => {
     joinAttempt.current?.abort();
     joinAttempt.current = null;
+    microphoneStarted.current = false;
+    deviceBusy.current = false;
     const current = session.current;
     if (!current) return;
     session.current = null;
@@ -108,19 +162,33 @@ export function MeetingVideo({
   const resetCall = useCallback(() => {
     setAudioVideo(null);
     setTiles([]);
-    setMuted(false);
-    setHasMic(true);
+    setMicOn(false);
+    setConnection("idle");
     setCameraOn(false);
-    setPending(false);
+    setDevicePending(null);
+    setDeviceFailure(null);
   }, []);
 
   // Leaving the page must turn the camera and microphone off.
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       void release();
-    },
-    [release],
-  );
+    };
+  }, [release]);
+
+  useLayoutEffect(() => {
+    if (!focusNext.current) return;
+    focusNext.current = false;
+    const target =
+      connection === "connecting"
+        ? cancelJoinButton.current
+        : connection === "connected"
+          ? microphoneButton.current
+          : (joinButton.current ?? heading.current);
+    target?.focus({ preventScroll: true });
+  }, [connection]);
 
   const applyVideoUpdate = useCallback(
     (updated: MeetingDetails) => {
@@ -131,7 +199,11 @@ export function MeetingVideo({
           ({ id }) => !knownIds.has(id),
         );
         return {
-          videoCall: updated.videoCall,
+          videoCall:
+            updated.videoCall?.active &&
+            updated.videoCall.id === endedCallId.current
+              ? current.videoCall
+              : updated.videoCall,
           status: updated.status,
           deleting: updated.deleting,
           ...(newRecordings?.length
@@ -147,13 +219,25 @@ export function MeetingVideo({
   useEffect(() => {
     if (!shouldRefresh) return;
     const controller = new AbortController();
+    let refreshing = false;
     const timer = window.setInterval(() => {
+      if (refreshing || ownerBusy.current) return;
+      const revision = updateRevision.current;
+      refreshing = true;
       fetchMeeting(meeting.id, controller.signal)
         .then(({ meeting: updated }) => {
-          if (!controller.signal.aborted) applyVideoUpdate(updated);
+          if (
+            !controller.signal.aborted &&
+            revision === updateRevision.current
+          ) {
+            applyVideoUpdate(updated);
+          }
         })
         // A missed refresh is retried on the next interval.
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          refreshing = false;
+        });
     }, CALL_REFRESH_MS);
     return () => {
       window.clearInterval(timer);
@@ -162,16 +246,28 @@ export function MeetingVideo({
   }, [shouldRefresh, meeting.id, applyVideoUpdate]);
 
   async function join() {
-    if (joinAttempt.current) return;
+    if (joinAttempt.current || !canJoin) return;
     const attempt = new AbortController();
     joinAttempt.current = attempt;
     const { signal } = attempt;
-    setPending(true);
+    focusNext.current = true;
+    setConnection("connecting");
     setError("");
     setNotice("");
+    let requestedSession = false;
     try {
       const data = await joinVideoCall(meeting.id);
       if (signal.aborted) return;
+      requestedSession = true;
+      const revision = ++updateRevision.current;
+      // Refreshing call metadata is separate from establishing audio and video.
+      void fetchMeeting(meeting.id, signal)
+        .then(({ meeting: updated }) => {
+          if (!signal.aborted && revision === updateRevision.current) {
+            applyVideoUpdate(updated);
+          }
+        })
+        .catch(() => undefined);
       const sdk = await import("amazon-chime-sdk-js");
       if (signal.aborted) return;
       const logger = new sdk.ConsoleLogger("video-call", sdk.LogLevel.ERROR);
@@ -186,7 +282,21 @@ export function MeetingVideo({
         devices,
       );
       const av = meetingSession.audioVideo;
+      let connectedOnce = false;
       const observer: AudioVideoObserver = {
+        audioVideoDidStartConnecting(reconnecting) {
+          if (!signal.aborted && reconnecting && connectedOnce)
+            setConnection("reconnecting");
+        },
+        audioVideoDidStart() {
+          if (signal.aborted) return;
+          connectedOnce = true;
+          const wasConnecting =
+            document.activeElement === cancelJoinButton.current;
+          if (wasConnecting) focusNext.current = true;
+          setAudioVideo(av);
+          setConnection("connected");
+        },
         videoTileDidUpdate(state: VideoTileState) {
           if (signal.aborted || state.tileId === null || state.isContent)
             return;
@@ -196,10 +306,16 @@ export function MeetingVideo({
             local: state.localTile,
             userId: state.boundExternalUserId,
           };
-          setTiles((current) => [
-            ...current.filter((item) => item.id !== tile.id),
-            tile,
-          ]);
+          setTiles((current) => {
+            const existing = current.find((item) => item.id === tile.id);
+            if (!existing) return [...current, tile];
+            if (
+              existing.local === tile.local &&
+              existing.userId === tile.userId
+            )
+              return current;
+            return current.map((item) => (item.id === tile.id ? tile : item));
+          });
         },
         videoTileWasRemoved(tileId: number) {
           if (signal.aborted) return;
@@ -209,73 +325,116 @@ export function MeetingVideo({
           if (session.current?.audioVideo !== av) return;
           const ended =
             status.statusCode() === sdk.MeetingSessionStatusCode.MeetingEnded;
+          if (ended) {
+            endedCallId.current = data.callId;
+            ++updateRevision.current;
+            onChange((current) => {
+              const previous = current.videoCall;
+              if (!previous || previous.id !== data.callId) return {};
+              return {
+                videoCall: {
+                  ...previous,
+                  active: false,
+                  recordingStatus:
+                    previous.recordingStatus === "recording"
+                      ? "processing"
+                      : previous.recordingStatus,
+                },
+              };
+            });
+          }
+          const focused = document.activeElement;
+          focusNext.current =
+            focused instanceof HTMLElement &&
+            Boolean(heading.current?.closest("section")?.contains(focused));
           void release();
           resetCall();
+          setConfirmation(null);
           setNotice(ended ? "The video call has ended." : "");
-          if (!ended) setError("You were disconnected from the video call.");
+          if (!ended)
+            setError(
+              "You were disconnected. Join again when your connection is back.",
+            );
         },
       };
       av.addObserver(observer);
       session.current = { audioVideo: av, observer };
-      try {
-        const device = await requestDevice("audio");
-        if (signal.aborted) return;
-        await av.startAudioInput(device);
-      } catch {
-        // People without a microphone can still watch and listen.
-        if (!signal.aborted) {
-          setHasMic(false);
-          setNotice("Joined without a microphone.");
-        }
-      }
-      if (signal.aborted) {
-        // An input that finished starting after release still needs to stop.
-        await av.stopAudioInput();
-        return;
-      }
+      av.realtimeMuteLocalAudio();
       if (audio.current) await av.bindAudioElement(audio.current);
       if (signal.aborted) return;
       av.start();
-      setAudioVideo(av);
-      const latest = await fetchMeeting(meeting.id);
-      if (!signal.aborted) applyVideoUpdate(latest.meeting);
     } catch (err) {
       if (signal.aborted) return;
+      focusNext.current = document.activeElement === cancelJoinButton.current;
       void release();
       resetCall();
-      setError(message(err, "We couldn't join the video call."));
-    } finally {
-      if (!signal.aborted) setPending(false);
+      setError(message(err, "We couldn't join the video call. Try again."));
+      if (!requestedSession) {
+        const revision = ++updateRevision.current;
+        void fetchMeeting(meeting.id)
+          .then(({ meeting: updated }) => {
+            if (mounted.current && revision === updateRevision.current)
+              applyVideoUpdate(updated);
+          })
+          .catch(() => undefined);
+      }
     }
   }
 
   function leave() {
+    focusNext.current = true;
     void release();
     resetCall();
+    setConfirmation(null);
+    setError("");
+    setNotice(
+      inCall ? "You left the video call." : "You canceled your connection.",
+    );
   }
 
-  function toggleMute() {
-    if (!audioVideo) return;
-    if (muted) audioVideo.realtimeUnmuteLocalAudio();
-    else audioVideo.realtimeMuteLocalAudio();
-    setMuted(!muted);
-  }
-
-  async function toggleCamera() {
+  async function toggleDevice(device: Device) {
     const signal = joinAttempt.current?.signal;
-    if (!audioVideo || session.current?.audioVideo !== audioVideo || !signal)
+    if (
+      !audioVideo ||
+      session.current?.audioVideo !== audioVideo ||
+      !signal ||
+      deviceBusy.current ||
+      connection !== "connected"
+    )
       return;
-    setPending(true);
+    deviceBusy.current = true;
+    setDevicePending(device);
+    setDeviceFailure(null);
     setError("");
     try {
-      if (cameraOn) {
+      if (device === "microphone") {
+        if (micOn) {
+          audioVideo.realtimeMuteLocalAudio();
+          setMicOn(false);
+          return;
+        }
+        if (!microphoneStarted.current) {
+          const deviceId = await requestDevice("audio");
+          if (signal.aborted) return;
+          await audioVideo.startAudioInput(deviceId);
+          if (signal.aborted) {
+            await audioVideo.stopAudioInput();
+            return;
+          }
+          microphoneStarted.current = true;
+        }
+        if (!audioVideo.realtimeUnmuteLocalAudio()) {
+          throw new Error("Microphone could not be unmuted.");
+        }
+        setMicOn(true);
+      } else if (cameraOn) {
         audioVideo.stopLocalVideoTile();
+        setCameraOn(false);
         await audioVideo.stopVideoInput();
-        if (!signal.aborted) setCameraOn(false);
       } else {
-        const device = await requestDevice("video");
+        const deviceId = await requestDevice("video");
         if (signal.aborted) return;
-        await audioVideo.startVideoInput(device);
+        await audioVideo.startVideoInput(deviceId);
         if (signal.aborted) {
           await audioVideo.stopVideoInput();
           return;
@@ -284,35 +443,71 @@ export function MeetingVideo({
         setCameraOn(true);
       }
     } catch (err) {
-      if (!signal.aborted)
-        setError(message(err, "We couldn't use your camera."));
+      if (!signal.aborted) {
+        setDeviceFailure(device);
+        setError(deviceError(err, device));
+      }
     } finally {
-      if (!signal.aborted) setPending(false);
+      if (!signal.aborted) {
+        deviceBusy.current = false;
+        setDevicePending(null);
+      }
     }
   }
 
-  async function runOwnerAction(
-    action: () => Promise<{ meeting: MeetingDetails }>,
-  ) {
-    setPending(true);
+  async function runOwnerAction(kind: OwnerAction) {
+    if (ownerBusy.current || !canManage) return;
+    ownerBusy.current = true;
+    ++updateRevision.current;
+    setOwnerPending(kind);
     setError("");
+    setConfirmationError("");
     try {
-      const data = await action();
-      applyVideoUpdate(data.meeting);
-      return true;
+      const action =
+        kind === "end"
+          ? endVideoCall
+          : kind === "stop"
+            ? stopVideoRecording
+            : startVideoRecording;
+      const { meeting: updated } = await action(meeting.id);
+      if (!mounted.current) return;
+      if (kind !== "end") focusRecording.current = true;
+      applyVideoUpdate(updated);
+      if (kind === "end") {
+        focusNext.current = true;
+        void release();
+        resetCall();
+        setNotice("The video call has ended.");
+      }
+      setConfirmation(null);
     } catch (err) {
-      setError(message(err, "We couldn't update the video call."));
-      return false;
+      if (!mounted.current) return;
+      const copy = message(
+        err,
+        "We couldn't update the video call. Try again.",
+      );
+      if (kind === "end" || kind === "record") setConfirmationError(copy);
+      else setError(copy);
+      // Setup can fail after capture starts. Refresh so Retry setup and Stop are shown.
+      try {
+        const { meeting: updated } = await fetchMeeting(meeting.id);
+        if (mounted.current) {
+          applyVideoUpdate(updated);
+          if (
+            kind === "record" &&
+            updated.videoCall?.recordingStatus !== "none"
+          ) {
+            focusRecording.current = true;
+            setConfirmation(null);
+            setError(copy);
+          }
+        }
+      } catch {
+        // Keep the original error available to the person who took the action.
+      }
     } finally {
-      setPending(false);
-    }
-  }
-
-  async function endForEveryone() {
-    if (await runOwnerAction(() => endVideoCall(meeting.id))) {
-      await release();
-      resetCall();
-      setNotice("The video call has ended.");
+      ownerBusy.current = false;
+      if (mounted.current) setOwnerPending(null);
     }
   }
 
@@ -320,149 +515,368 @@ export function MeetingVideo({
     meeting.participants.find((person) => person.id === tile.userId)
       ?.displayName ?? "Participant";
 
+  const connectionLabel = {
+    idle: "",
+    connecting: "Connecting to the video call…",
+    connected: "You joined the video call.",
+    reconnecting: "Reconnecting to the video call…",
+  }[connection];
+  const recordingLabel = recording
+    ? setupPending
+      ? "Recording · setup needs attention"
+      : "Recording"
+    : processing
+      ? "Preparing recording"
+      : call?.recordingStatus === "ready"
+        ? "Recording ready"
+        : call?.recordingStatus === "failed"
+          ? "Recording unavailable"
+          : "";
+  const ready = call?.recordingStatus === "ready";
+  const failed = call?.recordingStatus === "failed";
+  const endDialog = confirmation === "end";
+
+  useLayoutEffect(() => {
+    if (ownerPending || !focusRecording.current) return;
+    focusRecording.current = false;
+    recordingStatus.current?.focus({ preventScroll: true });
+  }, [ownerPending]);
+  const recordingDetail = setupPending
+    ? canManage
+      ? "Capture is running. Retry setup so the recording can be saved as an MP4."
+      : "Capture is running. The owner needs to finish setting up the MP4."
+    : recording
+      ? "Audio and video from this call will be saved under Recordings."
+      : processing
+        ? "The MP4 will appear under Recordings. Transcription starts when it's ready."
+        : failed
+          ? "The call recording couldn't be saved."
+          : "";
+
   return (
     <section
       className="meeting-section video-call"
       aria-labelledby="video-call-heading"
     >
-      <div className="meeting-section-heading">
-        <h2 id="video-call-heading">Video call</h2>
-        {live && <span className="video-live">Live</span>}
+      <div className="meeting-section-heading video-call-heading">
+        <h2 id="video-call-heading" tabIndex={-1} ref={heading}>
+          Video call
+        </h2>
+        {live && (
+          <span className="video-live">
+            <span aria-hidden="true" />
+            Live
+          </span>
+        )}
       </div>
       <audio ref={audio} />
-      {recording && (
-        <p className="video-recording" role="status">
-          {setupPending
-            ? "This call is being recorded. Recording setup is still pending."
-            : "This call is being recorded and will be transcribed."}
-        </p>
-      )}
-      {audioVideo ? (
-        <>
-          {tiles.length ? (
-            <div className="video-grid">
-              {tiles.map((tile) => (
-                <VideoTile
-                  key={tile.id}
-                  tile={tile}
-                  name={nameFor(tile)}
-                  audioVideo={audioVideo}
-                />
-              ))}
-            </div>
-          ) : (
-            <p className="meeting-empty-copy">No cameras are on yet.</p>
-          )}
-          <div className="video-controls">
-            <button
-              type="button"
-              className="button button-secondary"
-              disabled={!hasMic}
-              aria-pressed={muted}
-              onClick={toggleMute}
-            >
-              {muted ? "Unmute" : "Mute"}
-            </button>
-            <button
-              type="button"
-              className="button button-secondary"
-              disabled={pending}
-              aria-pressed={cameraOn}
-              onClick={() => void toggleCamera()}
-            >
-              {cameraOn ? "Turn camera off" : "Turn camera on"}
-            </button>
-            {canStartRecording && (
-              <button
-                type="button"
-                className="button button-secondary"
-                disabled={pending}
-                onClick={() =>
-                  void runOwnerAction(() => startVideoRecording(meeting.id))
-                }
-              >
-                {/* Both labels send the same POST. A retry uses the saved capture. */}
-                {setupPending ? "Retry recording setup" : "Start recording"}
-              </button>
-            )}
-            {canManage && recording && (
-              <button
-                type="button"
-                className="button button-secondary"
-                disabled={pending}
-                onClick={() =>
-                  void runOwnerAction(() => stopVideoRecording(meeting.id))
-                }
-              >
-                Stop recording
-              </button>
-            )}
-            <button
-              type="button"
-              className="button button-secondary"
-              onClick={leave}
-            >
-              Leave
-            </button>
-            {canManage && (
-              <button
-                type="button"
-                className="button button-primary"
-                disabled={pending}
-                onClick={() => void endForEveryone()}
-              >
-                End for everyone
-              </button>
-            )}
+      <p className="video-announcement" role="status" aria-atomic="true">
+        {connectionLabel}
+      </p>
+      <p className="video-announcement" role="status" aria-atomic="true">
+        {recordingLabel}
+      </p>
+      {recordingLabel && (
+        <div
+          ref={recordingStatus}
+          tabIndex={-1}
+          className={`video-recording-status ${recording ? "video-recording-active" : failed ? "video-recording-failed" : ""}`}
+        >
+          <div>
+            <strong>
+              {recording && (
+                <span className="video-record-dot" aria-hidden="true" />
+              )}
+              {recordingLabel}
+            </strong>
+            {recordingDetail && <p>{recordingDetail}</p>}
           </div>
-        </>
-      ) : (
-        <div className="video-controls">
-          {meeting.deleting ? (
-            <p className="meeting-empty-copy">
-              Video calls are unavailable while this meeting is being deleted.
-            </p>
-          ) : live || meeting.canManage ? (
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={pending}
-              onClick={() => void join()}
-            >
-              {pending
-                ? "Connecting…"
-                : live
-                  ? "Join video call"
-                  : "Start video call"}
-            </button>
-          ) : (
-            <p className="meeting-empty-copy">
-              The meeting owner hasn&apos;t started a video call.
-            </p>
+          {ready && (
+            <InPageLink targetId="recordings-heading">
+              View recordings
+            </InPageLink>
           )}
         </div>
       )}
-      {processing && (
-        <WorkStatus
-          kind="upload"
-          label="Preparing the call recording"
-          detail="It will appear under Recordings when it's ready, and transcription will start automatically."
-        />
+
+      {audioVideo && inCall ? (
+        <>
+          <div className="video-stage">
+            {tiles.length ? (
+              <div className="video-grid">
+                {tiles.map((tile) => (
+                  <VideoTile
+                    key={tile.id}
+                    tile={tile}
+                    name={nameFor(tile)}
+                    audioVideo={audioVideo}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="video-audio-stage">
+                <span className="video-stage-icon">
+                  <Icon name="video-camera" size={23} />
+                </span>
+                <strong>No cameras are on</strong>
+                <span>You can still talk and listen in the call.</span>
+              </div>
+            )}
+          </div>
+          <div className="video-connected-state">
+            <span>
+              {connection === "reconnecting" ? "Reconnecting…" : "In the call"}
+            </span>
+            <span>
+              Mic {micOn ? "on" : "off"} <span aria-hidden="true">·</span>{" "}
+              Camera {cameraOn ? "on" : "off"}
+            </span>
+          </div>
+          <div
+            className="video-controls"
+            role="group"
+            aria-label="Your call controls"
+          >
+            <button
+              ref={microphoneButton}
+              type="button"
+              className="button button-secondary"
+              aria-disabled={
+                devicePending !== null || connection === "reconnecting"
+              }
+              onClick={() => void toggleDevice("microphone")}
+            >
+              <Icon name={micOn ? "mic" : "mic-off"} size={17} />
+              <PendingLabel
+                pending={devicePending === "microphone"}
+                label={
+                  micOn
+                    ? "Mute mic"
+                    : deviceFailure === "microphone"
+                      ? "Retry mic"
+                      : "Unmute mic"
+                }
+                pendingLabel="Opening mic…"
+              />
+            </button>
+            <button
+              type="button"
+              className="button button-secondary"
+              aria-disabled={
+                devicePending !== null || connection === "reconnecting"
+              }
+              onClick={() => void toggleDevice("camera")}
+            >
+              <Icon
+                name={cameraOn ? "video-camera" : "video-camera-off"}
+                size={17}
+              />
+              <PendingLabel
+                pending={devicePending === "camera"}
+                label={
+                  cameraOn
+                    ? "Turn camera off"
+                    : deviceFailure === "camera"
+                      ? "Retry camera"
+                      : "Turn camera on"
+                }
+                pendingLabel="Updating camera…"
+              />
+            </button>
+            <button
+              type="button"
+              className="button button-secondary video-leave"
+              onClick={leave}
+            >
+              Leave call
+            </button>
+          </div>
+          {canManage && (
+            <div className="video-host">
+              <h3>Host controls</h3>
+              <div
+                className="video-controls"
+                role="group"
+                aria-label="Host controls"
+              >
+                {canStartRecording &&
+                  (setupPending ? (
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      disabled={ownerPending !== null}
+                      onClick={() => void runOwnerAction("retry")}
+                    >
+                      <PendingLabel
+                        pending={ownerPending === "retry"}
+                        label="Retry recording setup"
+                        pendingLabel="Retrying setup…"
+                      />
+                    </button>
+                  ) : (
+                    <MeetingDialogTrigger
+                      className="button button-secondary"
+                      disabled={ownerPending !== null}
+                      onClick={() => {
+                        setConfirmationError("");
+                        setConfirmation("record");
+                      }}
+                    >
+                      Start recording
+                    </MeetingDialogTrigger>
+                  ))}
+                {recording && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    disabled={ownerPending !== null}
+                    onClick={() => void runOwnerAction("stop")}
+                  >
+                    <PendingLabel
+                      pending={ownerPending === "stop"}
+                      label="Stop recording"
+                      pendingLabel="Stopping recording…"
+                    />
+                  </button>
+                )}
+                <MeetingDialogTrigger
+                  className="button button-danger video-end"
+                  disabled={ownerPending !== null}
+                  onClick={() => {
+                    setConfirmationError("");
+                    setConfirmation("end");
+                  }}
+                >
+                  End for everyone
+                </MeetingDialogTrigger>
+              </div>
+            </div>
+          )}
+        </>
+      ) : connection === "connecting" ? (
+        <div className="video-lobby">
+          <WorkStatus
+            kind="upload"
+            label="Connecting to the call"
+            detail="Your microphone and camera are off."
+          />
+          <button
+            ref={cancelJoinButton}
+            type="button"
+            className="button button-quiet"
+            onClick={leave}
+          >
+            Cancel connection
+          </button>
+        </div>
+      ) : (
+        <div className="video-lobby">
+          <div className="video-lobby-copy">
+            <span className="video-lobby-icon">
+              <Icon name="video-camera" size={22} />
+            </span>
+            <div>
+              <strong>
+                {meeting.deleting
+                  ? "Video call unavailable"
+                  : live
+                    ? "Call in progress"
+                    : canJoin
+                      ? "Ready to start a call"
+                      : meeting.status === "cancelled"
+                        ? "Meeting cancelled"
+                        : "Waiting for the meeting owner"}
+              </strong>
+              <p>
+                {meeting.deleting
+                  ? "This meeting is being deleted."
+                  : canJoin
+                    ? "Your microphone and camera start off."
+                    : meeting.status === "cancelled"
+                      ? "A new call can't start for a cancelled meeting."
+                      : "You can join when the owner starts the call."}
+              </p>
+            </div>
+          </div>
+          {canJoin && (
+            <button
+              ref={joinButton}
+              type="button"
+              className="button button-primary"
+              onClick={() => void join()}
+            >
+              {live ? "Join video call" : "Start video call"}
+            </button>
+          )}
+        </div>
       )}
-      {call?.recordingStatus === "failed" && (
-        <p className="meeting-record-meta" role="status">
-          The last call recording couldn&apos;t be saved.
-        </p>
-      )}
-      {notice && (
-        <p className="meeting-record-meta" role="status">
-          {notice}
-        </p>
-      )}
-      {error && (
-        <p className="auth-alert" role="alert">
-          {error}
-        </p>
+      <p className="video-feedback" role="status" aria-atomic="true">
+        {notice}
+      </p>
+      <p className="auth-alert video-feedback" role="alert" aria-atomic="true">
+        {error}
+      </p>
+      {confirmation && canManage && (
+        <MeetingDialog
+          title={endDialog ? "End call for everyone?" : "Start recording?"}
+          pending={ownerPending !== null}
+          initialFocus=".video-dialog-cancel"
+          onClose={() => setConfirmation(null)}
+          compact
+        >
+          <div className="video-confirmation">
+            <p>
+              {endDialog
+                ? "Everyone will be disconnected from the video call."
+                : "Anyone in the call can see when recording is active. Let them know before you start."}
+            </p>
+            {endDialog && meeting.status === "scheduled" && (
+              <p>The meeting will be marked as completed.</p>
+            )}
+            {endDialog && recording && (
+              <p>
+                {setupPending
+                  ? "Recording will stop. MP4 setup is incomplete."
+                  : "The recording will stop and be prepared under Recordings."}
+              </p>
+            )}
+            {!endDialog && (
+              <p>
+                Audio and video will appear under Recordings. Transcription
+                starts when the file is ready.
+              </p>
+            )}
+            <p className="auth-alert video-feedback" role="alert">
+              {confirmationError}
+            </p>
+            <div className="video-controls">
+              <button
+                type="button"
+                className="button button-secondary video-dialog-cancel"
+                disabled={ownerPending !== null}
+                onClick={() => setConfirmation(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={`button ${endDialog ? "button-danger" : "button-primary"}`}
+                aria-disabled={ownerPending !== null}
+                onClick={() =>
+                  void runOwnerAction(endDialog ? "end" : "record")
+                }
+              >
+                <PendingLabel
+                  pending={ownerPending !== null}
+                  label={endDialog ? "End for everyone" : "Start recording"}
+                  pendingLabel={
+                    endDialog ? "Ending call…" : "Starting recording…"
+                  }
+                />
+              </button>
+            </div>
+          </div>
+        </MeetingDialog>
       )}
     </section>
   );

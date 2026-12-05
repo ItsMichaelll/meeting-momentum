@@ -18,6 +18,9 @@ backend/.lambda-package/
 infra/modules/lambda/function.zip
 __pycache__/
 
+# Package manager cache
+.pnpm-store/
+
 # Secrets
 *.pem
 *.key

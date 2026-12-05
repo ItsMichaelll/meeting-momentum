@@ -23,7 +23,7 @@ To deploy, you need permission to run GitHub Actions in the team repository and 
 | Secret `TF_STATE_KEY`                                   | The full state-object key assigned to this deployment, including its prefix. Setup, updates, and Teardown must use the same key. |
 | Secrets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` | The approved AWS credentials for this environment.                                                                               |
 
-The GitHub runner installs Terraform, Node, pnpm, and Python. You can complete the walkthrough in a browser without installing them locally. AWS must permit the workflow to provision the project services and use Transcribe and the configured Bedrock model. [Workflow configuration](../.github/workflows/main.yml)
+The GitHub runner installs Terraform, Node, pnpm, and Python. You can complete the walkthrough in a browser without installing them locally. AWS must permit the workflow to provision the project services and use Transcribe and the configured Bedrock model. Video calls also need a region that supports Amazon Chime SDK meetings and media pipelines, and an AWS user that can manage CloudFront and create the Chime SDK media pipelines service-linked role. Setup creates that role on its first run. [Workflow configuration](../.github/workflows/main.yml)
 
 ### Run Setup and open the site
 
@@ -31,9 +31,9 @@ The GitHub runner installs Terraform, Node, pnpm, and Python. You can complete t
 2. For the first deployment or the first run after a successful Teardown, leave **Verify existing tables instead of creating schema and sample data** **unchecked**. This creates the tables and loads the seed data. Check this box only when updating an existing deployment whose tables and sample data are already in place. This verifies row counts and does not run a schema migration.
 3. Start the workflow. Allow about **10–15 minutes** for a fresh setup. AWS provisioning times vary.
 4. Open the completed run. Check for a green result and successful **Terraform Apply** step. Note that the **Verified database sample data** summary reports counts read back from PostgreSQL. A fresh seed creates **5 profiles, 3 meetings, 15 participant rows, 3 decisions, and 5 action items**.
-5. Open **Website** in the run summary.
+5. Open **Website** in the run summary. It is an `https://…cloudfront.net` address. A new address can take a few minutes to start working, and it changes each time the environment is rebuilt after Teardown.
 
-Note: The seed data's sample profiles use fictional sign-in identifiers, and exist only to demonstrate database relationships with no usable Cognito passwords. A newly registered account starts with its own empty meeting list. Create a meeting and invite another real registered user to see the same data from both sides.
+Note: The seed data's sample profiles use fictional sign-in identifiers, and exist only to demonstrate database relationships with no usable Cognito passwords. They are labeled **(sample)**, for example **Gary Shadders (sample)**. When adding participants, choose the real registered account, not the sample profile with the same name. A newly registered account starts with its own empty meeting list. Create a meeting and invite another real registered user to see the same data from both sides.
 
 ## Create an account
 
@@ -90,11 +90,13 @@ The meeting owner can also use **Edit item** to change the assignment or deadlin
 
 ## Start or join a video call
 
-Open the meeting and find **Video call**. The meeting owner selects **Start video call**. Once the call is live, invited participants can open the same meeting and select **Join video call**.
+Open the meeting and find **Video call**. The meeting owner selects **Start video call**. Once the call is live, invited participants can open the same meeting and select **Join video call**. The page checks for a started call every 10 seconds, so the button can take a moment to appear. Refreshing the page also works. Use the HTTPS website and allow camera and microphone access when the browser asks.
+
+Cameras start off. Select **Turn camera on** to share video, and **Mute mic** to silence your microphone. **Leave** disconnects only you, and you can rejoin while the call is live. Only the owner sees **Host controls**, which hold the recording buttons and **End for everyone**.
 
 To record the call, the owner selects **Start recording**. Select **Stop recording** to stop the recording while continuing the call, or **End for everyone** to end the call and stop any active recording. Ending the call marks a scheduled meeting as **Completed**.
 
-Once processing finishes, the recording appears under **Recordings** and transcription starts automatically.
+Processing usually takes a few minutes after recording stops. Once it finishes, the recording appears under **Recordings** and transcription starts automatically. If preparing the MP4 fails while the call is still recording, the owner can select **Retry recording setup** before stopping or ending the call.
 
 ## Upload an existing recording
 
@@ -141,7 +143,7 @@ By default, reminders are scheduled 24 hours before an open or in-progress item 
 
 ## Architecture Diagram
 
-[Architecture diagram goes here]
+![Meeting Momentum architecture showing the browser, CloudFront, Cognito, API Gateway, Chime SDK, Lambda and PostgreSQL in a private VPC with VPC endpoints, Secrets Manager, S3, Transcribe, Bedrock, EventBridge Scheduler, and SNS](images/system_architecture.png)
 
 ## How the deployment works
 
@@ -167,6 +169,11 @@ To check the recording workflow, open a **Completed** meeting you own and upload
 | The transcript has not appeared                                   | If transcription is still running, select **Check status**. If it failed, select **Retry transcription**.                                                                                                |
 | The summary will not generate                                     | Check that the selected recording has an approved transcript. If generation failed, select **Retry summary**.                                                                                            |
 | A shared summary mentions a task, but the assignee cannot find it | Under **Suggested action items**, the owner must select **Add action item**, confirm the assignee and due date, and save. The task then appears under **Action items → Assigned to me** for that person. |
+| A participant cannot join a video call | Check that the owner started the call and is still in it, because Chime ends a call after everyone leaves. Refresh the participant's page. Check that the real account, not a **(sample)** profile, is a participant, and that each person uses a separate browser or device. |
+| **Video calling is unavailable right now** | The Chime request failed. Check the API Lambda logs in CloudWatch for the error code, and confirm the deployment region supports Amazon Chime SDK. |
+| A video call joins without a microphone | Use the HTTPS website and allow microphone access in the browser and operating system, then leave and rejoin. |
+| A call disconnects right after joining | Some campus and work networks block the media connection. Try another network, such as a phone hotspot. |
+| A call recording stays in preparation | Chime usually needs a few minutes after recording stops. If the meeting reports a failure, the recording could not be saved. |
 
 ## Remove the environment
 
@@ -180,4 +187,8 @@ To deploy again, follow [Run Setup and open the site](#run-setup-and-open-the-si
 
 ## AI usage disclosure
 
-Codex was primarily used for enforcing UI/UX consistency based upon a UI design that we personally made ourselves. Alongside this, it was also used for review, debugging, and documentation assistance. Everything generated via AI tools was carefully read and approved during quality passes and PR reviews.
+Codex was primarily used for enforcing UI/UX consistency based upon a UI design that we personally made ourselves. Alongside this, it was also used for review, debugging, and documentation assistance. ChatGPT/Codex also assisted with reviewing video call access, debugging Terraform issues, and drafting the outline of an earlier version of this guide.
+
+Claude Code assisted with implementation, debugging, and documentation. Its work included resolving merge conflicts between team branches, debugging the deployment workflow, limiting recording uploads to completed meetings, and labeling the sample data.
+
+Everything generated via AI tools was carefully read and approved during quality passes and PR reviews, and changes were checked with the automated tests, Terraform validation, and the GitHub Actions pipeline.
