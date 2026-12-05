@@ -1,16 +1,18 @@
 # Meeting Momentum Frontend
 
-The Next.js frontend for Meeting Momentum.
+Meeting Momentum uses Next.js and React to build a static site. The browser signs users in with Amazon Cognito and calls the deployed API Gateway API for meeting data. For a walkthrough of the application, see the [User Guide](../docs/User%20Guide.md).
 
 ## Prerequisites
 
-- Node.js 20.9 or newer
-- pnpm 12.9.1
+- Node.js 20.19 or later in the 20.x line, 22.13 or later in the 22.x line, or 24+. The frontend CI workflow uses Node 20.
+- pnpm 12.9.1, the version pinned in `frontend/package.json`.
+- A deployed Meeting Momentum environment for sign-in, meeting data, recordings, and calls.
 
-## Configure sign-in
+## Configure sign-in and the API
 
-1. Run the Terraform apply workflow for your GitHub environment. In the completed run, open **Terraform Apply** and find `user_pool_id`, `user_pool_client_id`, and `api_invoke_url` under **Outputs**.
-2. Create a file named `.env.local` inside the `frontend` directory. Copy the output values into it:
+1. To use an existing deployment, open its successful apply run in GitHub Actions. To deploy a branch, open **Actions → meeting momentum → Run workflow**, select the branch you want to preview, choose **Terraform_apply**, and select your GitHub environment. For a database that already has the current schema and sample data, check **Verify existing tables instead of creating schema and sample data**.
+2. When the run completes, expand the **Terraform Apply** step and locate `user_pool_id`, `user_pool_client_id`, and `api_invoke_url` under **Outputs**.
+3. Create `.env.local` inside the `frontend` directory. Copy the three output values from the same deployment. Keep the full API URL, including the stage and the trailing `/meetings` route.
 
 ```dotenv
 NEXT_PUBLIC_COGNITO_USER_POOL_ID=<user_pool_id>
@@ -18,9 +20,9 @@ NEXT_PUBLIC_COGNITO_CLIENT_ID=<user_pool_client_id>
 NEXT_PUBLIC_MEETINGS_API_URL=<api_invoke_url>
 ```
 
-Restart the development server after creating or changing this file.
+Restart the development server after creating or changing this file. The values are public browser configuration. On deployment, the workflow writes them to `/auth-config.json` so the static site can load its configuration at runtime.
 
-If Terraform is initialized locally with the same backend, you can also retrieve the IDs from the repository root:
+If Terraform is initialized locally with the same backend, you can also retrieve the values from the repository root.
 
 ```bash
 terraform -chdir=infra output -raw user_pool_id
@@ -30,74 +32,45 @@ terraform -chdir=infra output -raw api_invoke_url
 
 ## Run locally
 
-From this `frontend` directory:
+From the `frontend` directory, install the locked dependencies and start the development server.
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000), or the local URL printed in the terminal if port 3000 is in use. Changes update automatically. Press `Ctrl+C` to stop the server.
+Open [http://localhost:3000](http://localhost:3000). If Next.js chooses a different port, free port 3000 and restart before testing a recording upload. The media bucket allows uploads from the exact local origin `http://localhost:3000`. Changes update automatically. Press `Ctrl+C` to stop the server.
 
 ## Profiles and permissions
 
-The API must be deployed with the profile/permission routes for this branch.
-The three environment values above are unchanged. On an existing database, use
-the workflow's **Verify existing tables** option rather than initializing it again.
+After signing in, open **Profile** to see your account details and save notification preferences. Confirm the notification address to receive deadline reminders. The API creates your database profile automatically. Signed-in users can create meetings and see meetings they own or participate in. Seeded sample profiles use placeholder Cognito subjects, so a new registration starts with its own meeting list.
 
-After signing in, open **Profile** to see your account details and save
-notification preferences. Your database profile is created automatically. Any
-signed-in user can create a meeting and manage that meeting; lists show only
-meetings they own or have joined. No admin role selection is needed.
+## Meetings and action items
 
-Sample profiles use placeholder Cognito subjects. A new registration will start
-with an empty meeting list rather than inherit the sample users' records.
+- **Meetings.** Choose **New meeting** to enter the title, schedule, agenda and participants. The owner is included automatically. Use search or the **List**, **Week** and **Month** views to find a meeting. Details use `/meetings/details/?id=<uuid>`. Keep the `id` query parameter when sharing a link.
+- **Decisions and notes.** Owners can update the agenda and notes, add a decision, or choose **Edit decision** to revise it. Participants can read these entries. Each decision shows its author and timestamp and accepts up to 2,000 characters.
+- **Action items.** Owners can assign tasks with due dates. Assignees can update their own progress notes, mark an item complete, or reopen it from **Action items**.
 
-## Meetings
+### Video calls and recordings
 
-Select **New meeting** to enter its title, dates, description, agenda, status and
-participants. The owner is included automatically. Select a meeting card to open
-its details; owners can use **Edit meeting** and **Save notes**, while participants
-see a read-only view. Existing decisions and action items appear on the same page.
+In meeting details, the owner can select **Start video call**. Participants can **Join video call** once it starts. To test microphone and camera access, use localhost for development or the deployment’s HTTPS CloudFront **Website** link, and allow the browser to use the devices. The application uses the same API configuration for Amazon Chime SDK calls. The owner can optionally record a call. Once processing finishes, the recording appears under **Recordings** and transcription starts.
 
-## Decisions
+Owners can also upload an existing MP4 up to 2 GB. Select **Completed** in **New meeting** to show the optional recording field, or open a completed meeting and select **Upload recording**. The file goes directly from the browser to the private media bucket. You can navigate within the app while it uploads. Keep the tab open until it finishes. If the upload fails after meeting creation, reopen the meeting and upload the file again.
 
-Owners can record the decisions made in a meeting under **Decisions** on its details page. Enter the decision and select **Add decision**, or select **Edit** beside a decision to change its text. Each decision shows who recorded it and when, plus Edited with the time once it has been changed. A decision can be up to 2000 characters and cannot be empty. Participants see the same list read-only. Decisions are saved with the meeting, so they are still there after a refresh or signing in again, and deleting a meeting also deletes them.
+### Transcripts and summaries
 
-Only the meeting's owner can add or edit decisions; the API enforces this and rejects empty text, so it is not just hidden in the page
+The meeting details page checks an active transcription every 15 seconds. Owners can **Check status**, retry a failed transcription, or choose **Edit transcript** to correct the text. **Approve transcript** makes it available for summary generation. Participants can read the transcript and its approval status.
 
-### Recordings
+Choose **Generate summary** to create a private draft from an approved transcript. The owner can edit the draft before choosing **Share with participants**, then turn suggested follow-ups into assigned action items. See the [User Guide](../docs/User%20Guide.md#share-a-meeting-summary) for the full review and sharing workflow.
 
-Owners can attach an MP4 recording up to 2 GB. In **New meeting**, select
-**Completed** to show the optional **Recording** field. The upload starts
-after the meeting is created. Owners can also select **Upload recording** on an
-existing meeting's details page. The file goes straight from the browser to
-the private media bucket. A progress bar tracks the upload while you use the
-app. Keep the browser tab open until it finishes. Participants
-see the uploaded recordings list. If the upload fails after a meeting is
-created, the meeting is kept and the recording can be uploaded again from its
-details page. Deleting a meeting also deletes its recordings.
+## Frontend checks
 
-Uploads from `pnpm dev` work only on `http://localhost:3000`, the one local
-origin the bucket allows.
+Run these commands from `frontend`. The pull request workflow checks lint, TypeScript, and the static production build. The build writes the deployable site to `out/`.
 
-### Transcripts
+```bash
+pnpm lint
+pnpm typecheck
+pnpm build
+```
 
-Each uploaded recording is transcribed automatically by Amazon Transcribe. The
-recording shows **Transcribing…** and the page checks for the result every 15
-seconds; a few minutes is typical. If it seems stuck, the owner can select
-**Check status** to ask Amazon Transcribe directly; this never starts a second
-job. A failed job shows its reason, and the owner can select **Retry
-transcription**.
-
-Open **Transcript** under a recording to read it. Owners can correct the text,
-**Save changes**, and **Approve** it. Changing an approved transcript clears the
-approval until it is approved again. Participants see the current text and
-whether it has been approved.
-
-Details use `/meetings/details/?id=<uuid>` so direct links and refresh work on the
-S3 static site. Keep the `id` query parameter when sharing a link.
-
-Deploy this branch's backend before testing the extended forms against AWS; the
-previous API does not accept the new creation/participant fields. Environment
-values are unchanged, and no schema migration is needed.
+To check formatting, run `pnpm format:check`. To run the standalone tests with Node 24+, use `node --test tests/*.test.mjs`. They exercise action-item rules, meeting edits, and recording uploads during meeting creation.
